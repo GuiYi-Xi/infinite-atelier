@@ -10,6 +10,7 @@ import { useThemeStore } from "@/stores/use-theme-store";
 import { CanvasImageSettingsPopover } from "./canvas-image-settings-popover";
 import { CanvasAudioSettingsPopover, type CanvasAudioSettingKey } from "./canvas-audio-settings-popover";
 import { CanvasPromptChipInput } from "./canvas-prompt-chip-input";
+import { CanvasPromptOptimizerPopover } from "./canvas-prompt-optimizer-popover";
 import { CanvasVideoSettingsPopover } from "./canvas-video-settings-popover";
 import { CanvasTextSettingsPopover } from "./canvas-text-settings-popover";
 import { CanvasNodeType, type CanvasGenerationMode, type CanvasNodeData } from "@/types/canvas";
@@ -33,7 +34,9 @@ export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfi
     const { t } = useTranslation();
     const globalConfig = useEffectiveConfig();
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
-    const theme = canvasThemes[useThemeStore((state) => state.theme)];
+    const themeName = useThemeStore((state) => state.theme);
+    const theme = canvasThemes[themeName];
+    const isDark = themeName === "dark";
     const mode = modeOverride ?? defaultMode(node.type);
     const config = buildNodeConfig(globalConfig, node, mode);
     const hasTextContent = node.type === CanvasNodeType.Text && Boolean(node.metadata?.content?.trim());
@@ -41,10 +44,12 @@ export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfi
     const isEditingExistingContent = hasTextContent || hasImageContent;
     const [prompt, setPrompt] = useState(node.metadata?.composerContent ?? node.metadata?.prompt ?? "");
     const [expanded, setExpanded] = useState(false);
+    const [previousPrompt, setPreviousPrompt] = useState<string | null>(null);
 
     // Restore prompts only when switching nodes; preserve the current input after generation on the same node.
     useEffect(() => {
         setPrompt(node.metadata?.composerContent ?? node.metadata?.prompt ?? "");
+        setPreviousPrompt(null);
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [node.id]);
 
@@ -69,27 +74,38 @@ export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfi
     return (
         <div
             data-canvas-no-zoom
-            className="rounded-2xl border p-3 shadow-2xl backdrop-blur"
-            style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }}
+            className="group/node-prompt-panel relative rounded-[8px] border p-3 shadow-xl backdrop-blur-2xl transition-all duration-200 ease-out animate-in fade-in-0 zoom-in-[0.98] focus-within:shadow-2xl"
+            style={{
+                background: isDark ? "rgba(24, 23, 21, 0.88)" : "rgba(255, 255, 255, 0.88)",
+                borderColor: isDark ? "rgba(255, 255, 255, 0.10)" : "rgba(0, 0, 0, 0.08)",
+                boxShadow: isDark
+                    ? "0 4px 6px -1px rgba(0, 0, 0, 0.3), 0 16px 36px -4px rgba(0, 0, 0, 0.5), inset 0 1px 0 0 rgba(255, 255, 255, 0.05)"
+                    : "0 4px 6px -1px rgba(0, 0, 0, 0.03), 0 12px 28px -4px rgba(28, 25, 23, 0.08), inset 0 1px 0 0 rgba(255, 255, 255, 0.85)",
+                color: theme.node.text,
+            }}
             onMouseDown={(event) => event.stopPropagation()}
             onPointerDown={(event) => event.stopPropagation()}
             onWheel={(event) => event.stopPropagation()}
         >
             {activeReferences.length ? (
                 <div className="mb-2 flex flex-wrap items-center gap-1.5">
-                    <span className="text-[11px] opacity-55">{t("canvas.promptPanel.references")}</span>
                     {activeReferences.map((reference) => (
                         <span
                             key={reference.id}
-                            className="inline-flex max-w-44 items-center gap-1.5 rounded-lg border px-1.5 py-1 text-xs"
-                            style={{ background: theme.toolbar.itemHover, borderColor: theme.node.stroke, color: theme.node.text }}
+                            className="inline-flex max-w-44 items-center gap-1.5 rounded-[6px] border px-2 py-0.5 text-xs font-medium transition-all"
+                            style={{
+                                background: isDark ? "rgba(255, 255, 255, 0.06)" : "rgba(0, 0, 0, 0.04)",
+                                borderColor: isDark ? "rgba(255, 255, 255, 0.08)" : "rgba(0, 0, 0, 0.06)",
+                                color: theme.node.text,
+                            }}
                             title={reference.title}
                         >
-                            {reference.kind === "image" && reference.previewUrl ? <img src={reference.previewUrl} alt="" className="size-6 rounded object-cover" /> : null}
-                            <span className="truncate font-medium">{reference.label}</span>
+                            {reference.kind === "image" && reference.previewUrl ? (
+                                <img src={reference.previewUrl} alt="" className="size-4 rounded-[3px] object-cover" />
+                            ) : null}
+                            <span className="truncate">{reference.label}</span>
                         </span>
                     ))}
-                    <span className="text-[11px] opacity-45">{t("canvas.promptPanel.mentionHint")}</span>
                 </div>
             ) : null}
             <CanvasPromptChipInput
@@ -97,23 +113,63 @@ export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfi
                 references={mentionReferences}
                 onChange={updatePrompt}
                 onSubmit={submit}
-                className="thin-scrollbar h-40 w-full cursor-text resize-none rounded-xl px-3 py-2 text-sm leading-5 outline-none"
+                className="thin-scrollbar min-h-[80px] max-h-[180px] w-full cursor-text resize-none rounded-[6px] px-3 py-2 text-sm leading-6 outline-none transition-colors"
                 style={{ background: "transparent", color: theme.node.text }}
                 placeholder={t(`canvas.promptPanel.${mode === "image" && hasImageContent ? "editImage" : mode === "text" && hasTextContent ? "editText" : mode}`)}
             />
 
-            <div className="mt-2 flex min-w-0 items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-2">
+            <div className="mt-2.5 flex min-w-0 items-center justify-between gap-2 pt-0.5 flex-nowrap">
+                <div className="flex min-w-0 items-center gap-1.5 flex-nowrap">
                     <Tooltip title={t("canvas.promptPanel.expandEditor")}>
-                        <Button type="text" className="!h-8 !w-8 !min-w-8 shrink-0 !rounded-full !bg-transparent !p-0" style={{ color: theme.node.text }} icon={<Maximize2 className="size-3.5" />} onClick={openExpandedEditor} aria-label={t("canvas.promptPanel.expandEditor")} />
+                        <Button
+                            type="text"
+                            className="!h-8 !w-8 !min-w-8 shrink-0 !rounded-[6px] !bg-transparent !p-0 opacity-70 transition-opacity hover:opacity-100"
+                            style={{ color: theme.node.text }}
+                            icon={<Maximize2 className="size-3.5" />}
+                            onClick={openExpandedEditor}
+                            aria-label={t("canvas.promptPanel.expandEditor")}
+                        />
                     </Tooltip>
+                    {mode === "image" || mode === "video" ? (
+                        <CanvasPromptOptimizerPopover
+                            prompt={prompt}
+                            modality={mode}
+                            iconOnly={true}
+                            onApply={(newPrompt) => {
+                                setPreviousPrompt(prompt);
+                                updatePrompt(newPrompt);
+                            }}
+                            onAppend={(extraPrompt) => {
+                                setPreviousPrompt(prompt);
+                                const updated = prompt.trim() ? `${prompt.trim()}\n${extraPrompt.trim()}` : extraPrompt.trim();
+                                updatePrompt(updated);
+                            }}
+                            onUndo={() => {
+                                if (previousPrompt !== null) {
+                                    updatePrompt(previousPrompt);
+                                    setPreviousPrompt(null);
+                                }
+                            }}
+                            canUndo={previousPrompt !== null}
+                            buttonClassName="!h-8 !w-8 !min-w-8 !rounded-[6px] !p-0 !text-xs !font-medium border border-amber-500/25 bg-amber-500/[0.08] hover:bg-amber-500/[0.15] text-amber-700 dark:text-amber-400"
+                        />
+                    ) : null}
+                    <div className="mx-0.5 h-3.5 w-px shrink-0 bg-black/[0.08] dark:bg-white/[0.10]" />
                     {mode === "image" ? (
                         <>
-                            <ModelPicker config={config} value={config.model} onChange={(model) => onConfigChange(node.id, { model })} capability="image" onMissingConfig={() => openConfigDialog(true)} className="max-w-[190px]" />
+                            <ModelPicker
+                                config={config}
+                                value={config.model}
+                                onChange={(model) => onConfigChange(node.id, { model })}
+                                capability="image"
+                                compact={true}
+                                onMissingConfig={() => openConfigDialog(true)}
+                                className="!h-8 !max-w-[150px] !rounded-[6px] !border-black/[0.08] text-xs hover:bg-black/[0.03] dark:!border-white/[0.10] dark:hover:bg-white/[0.05]"
+                            />
                             <CanvasImageSettingsPopover
                                 config={config}
                                 placement="topLeft"
-                                buttonClassName="!h-10 !max-w-[170px] !justify-start !rounded-full !px-3"
+                                buttonClassName="!h-8 !max-w-[170px] !justify-start !rounded-[6px] !px-2.5 !text-xs !border !border-black/[0.08] hover:bg-black/[0.03] dark:!border-white/[0.10] dark:hover:bg-white/[0.05]"
                                 onConfigChange={(key, value) => onConfigChange(node.id, key === "count" ? { count: Number(value) || 1 } : { [key]: value })}
                                 onMissingConfig={() => openConfigDialog(true)}
                                 onOpenChange={onImageSettingsOpenChange}
@@ -121,49 +177,119 @@ export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfi
                         </>
                     ) : mode === "video" ? (
                         <>
-                            <ModelPicker config={config} value={config.model} onChange={(model) => onConfigChange(node.id, { model })} capability="video" onMissingConfig={() => openConfigDialog(true)} className="max-w-[190px]" />
-                            <CanvasVideoSettingsPopover config={config} buttonClassName="!h-10 !max-w-[170px] !justify-start !rounded-full !px-3" onConfigChange={(key, value) => onConfigChange(node.id, videoConfigPatch(key, value))} />
+                            <ModelPicker
+                                config={config}
+                                value={config.model}
+                                onChange={(model) => onConfigChange(node.id, { model })}
+                                capability="video"
+                                compact={true}
+                                onMissingConfig={() => openConfigDialog(true)}
+                                className="!h-8 !max-w-[150px] !rounded-[6px] !border-black/[0.08] text-xs hover:bg-black/[0.03] dark:!border-white/[0.10] dark:hover:bg-white/[0.05]"
+                            />
+                            <CanvasVideoSettingsPopover
+                                config={config}
+                                buttonClassName="!h-8 !max-w-[170px] !justify-start !rounded-[6px] !px-2.5 !text-xs !border !border-black/[0.08] hover:bg-black/[0.03] dark:!border-white/[0.10] dark:hover:bg-white/[0.05]"
+                                onConfigChange={(key, value) => onConfigChange(node.id, videoConfigPatch(key, value))}
+                            />
                         </>
                     ) : mode === "audio" ? (
                         <>
-                            <ModelPicker config={config} value={config.model} onChange={(model) => onConfigChange(node.id, { model })} capability="audio" onMissingConfig={() => openConfigDialog(true)} className="max-w-[190px]" />
-                            <CanvasAudioSettingsPopover config={config} buttonClassName="!h-10 !max-w-[170px] !justify-start !rounded-full !px-3" onConfigChange={(key, value) => onConfigChange(node.id, audioConfigPatch(key, value))} />
+                            <ModelPicker
+                                config={config}
+                                value={config.model}
+                                onChange={(model) => onConfigChange(node.id, { model })}
+                                capability="audio"
+                                compact={true}
+                                onMissingConfig={() => openConfigDialog(true)}
+                                className="!h-8 !max-w-[150px] !rounded-[6px] !border-black/[0.08] text-xs hover:bg-black/[0.03] dark:!border-white/[0.10] dark:hover:bg-white/[0.05]"
+                            />
+                            <CanvasAudioSettingsPopover
+                                config={config}
+                                buttonClassName="!h-8 !max-w-[170px] !justify-start !rounded-[6px] !px-2.5 !text-xs !border !border-black/[0.08] hover:bg-black/[0.03] dark:!border-white/[0.10] dark:hover:bg-white/[0.05]"
+                                onConfigChange={(key, value) => onConfigChange(node.id, audioConfigPatch(key, value))}
+                            />
                         </>
                     ) : (
                         <>
-                            <ModelPicker config={config} value={config.model} onChange={(model) => onConfigChange(node.id, { model })} capability="text" onMissingConfig={() => openConfigDialog(true)} className="max-w-[190px]" />
-                            <CanvasTextSettingsPopover config={config} count={node.metadata?.textCount || 1} onConfigChange={(_, value) => onConfigChange(node.id, { reasoningEffort: value })} onCountChange={(textCount) => onConfigChange(node.id, { textCount })} />
+                            <ModelPicker
+                                config={config}
+                                value={config.model}
+                                onChange={(model) => onConfigChange(node.id, { model })}
+                                capability="text"
+                                compact={true}
+                                onMissingConfig={() => openConfigDialog(true)}
+                                className="!h-8 !max-w-[150px] !rounded-[6px] !border-black/[0.08] text-xs hover:bg-black/[0.03] dark:!border-white/[0.10] dark:hover:bg-white/[0.05]"
+                            />
+                            <CanvasTextSettingsPopover
+                                config={config}
+                                count={node.metadata?.textCount || 1}
+                                buttonClassName="!h-8 !max-w-[170px] !justify-start !rounded-[6px] !px-2.5 !text-xs !border !border-black/[0.08] hover:bg-black/[0.03] dark:!border-white/[0.10] dark:hover:bg-white/[0.05]"
+                                onConfigChange={(_, value) => onConfigChange(node.id, { reasoningEffort: value })}
+                                onCountChange={(textCount) => onConfigChange(node.id, { textCount })}
+                            />
                         </>
                     )}
                 </div>
-                <Button
-                    type="primary"
-                    className="!h-10 !min-w-16 shrink-0 !rounded-full !px-3"
-                    danger={isRunning}
-                    disabled={!isRunning && !prompt.trim()}
-                    onClick={() => (isRunning ? onStop(node.id) : submit())}
-                    aria-label={t(isRunning ? "canvas.promptPanel.stopGeneration" : "canvas.promptPanel.generate")}
-                >
-                    <span className="flex items-center gap-1.5">
+                <Tooltip title={t(isRunning ? "canvas.promptPanel.stopGeneration" : "canvas.promptPanel.generate")}>
+                    <Button
+                        type="primary"
+                        className="!h-8 !w-8 !min-w-8 shrink-0 !rounded-[6px] !p-0 font-medium transition-all active:scale-95 shadow-xs flex items-center justify-center"
+                        danger={isRunning}
+                        disabled={!isRunning && !prompt.trim()}
+                        onClick={() => (isRunning ? onStop(node.id) : submit())}
+                        aria-label={t(isRunning ? "canvas.promptPanel.stopGeneration" : "canvas.promptPanel.generate")}
+                    >
                         {isRunning ? (
-                            <>
-                                <LoaderCircle className="size-4 animate-spin" />
-                                <Square className="size-3.5 fill-current" />
-                                <span className="text-xs font-medium">{t("canvas.promptPanel.stop")}</span>
-                            </>
+                            <Square className="size-3.5 fill-current" />
                         ) : (
                             <ArrowUp className="size-4" />
                         )}
-                    </span>
-                </Button>
+                    </Button>
+                </Tooltip>
             </div>
-            <Modal title={t("canvas.promptPanel.editorTitle")} open={expanded} centered width={760} footer={null} onCancel={() => setExpanded(false)} destroyOnHidden>
-                <div data-canvas-no-zoom className="pt-2" onWheelCapture={(event) => event.stopPropagation()}>
+            <Modal
+                title={t("canvas.promptPanel.editorTitle")}
+                open={expanded}
+                centered
+                width={760}
+                footer={null}
+                onCancel={() => setExpanded(false)}
+                destroyOnHidden
+                className="[&_.ant-modal-content]:!rounded-[8px] [&_.ant-modal-content]:!border [&_.ant-modal-content]:!border-black/10 dark:[&_.ant-modal-content]:!border-white/10"
+            >
+                <div data-canvas-no-zoom className="flex flex-col gap-2 pt-2" onWheelCapture={(event) => event.stopPropagation()}>
+                    {mode === "image" || mode === "video" ? (
+                        <div className="flex items-center justify-between border-b pb-2" style={{ borderColor: theme.toolbar.border }}>
+                            <span className="text-xs font-semibold opacity-70">{t("canvas.promptOptimizer.title")}</span>
+                            <CanvasPromptOptimizerPopover
+                                prompt={prompt}
+                                modality={mode}
+                                onApply={(newPrompt) => {
+                                    setPreviousPrompt(prompt);
+                                    updatePrompt(newPrompt);
+                                }}
+                                onAppend={(extraPrompt) => {
+                                    setPreviousPrompt(prompt);
+                                    const updated = prompt.trim() ? `${prompt.trim()}\n${extraPrompt.trim()}` : extraPrompt.trim();
+                                    updatePrompt(updated);
+                                }}
+                                onUndo={() => {
+                                    if (previousPrompt !== null) {
+                                        updatePrompt(previousPrompt);
+                                        setPreviousPrompt(null);
+                                    }
+                                }}
+                                canUndo={previousPrompt !== null}
+                                placement="bottomRight"
+                                buttonClassName="!h-8 !rounded-[6px] !px-2.5 !text-xs !font-medium border border-amber-500/25 bg-amber-500/[0.08] hover:bg-amber-500/[0.15] text-amber-700 dark:text-amber-400"
+                            />
+                        </div>
+                    ) : null}
                     <CanvasPromptChipInput
                         value={prompt}
                         references={mentionReferences}
                         onChange={updatePrompt}
-                        className="thin-scrollbar h-[52dvh] min-h-80 w-full cursor-text overflow-y-auto rounded-xl border p-4 text-[15px] leading-6 outline-none"
+                        className="thin-scrollbar h-[52dvh] min-h-80 w-full cursor-text overflow-y-auto rounded-[8px] border p-4 text-[15px] leading-6 outline-none"
                         style={{ background: "transparent", borderColor: theme.toolbar.border, color: theme.node.text }}
                         placeholder={t(`canvas.promptPanel.${mode === "image" && hasImageContent ? "editImage" : mode === "text" && hasTextContent ? "editText" : mode}`)}
                     />

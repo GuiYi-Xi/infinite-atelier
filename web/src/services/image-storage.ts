@@ -1,9 +1,8 @@
-import localforage from "localforage";
-
-import { nanoid } from "nanoid";
 import i18n from "@/i18n";
 import { readImageMeta } from "@/lib/image-utils";
 import { proxyApiUrl } from "@/lib/api-proxy";
+import { createCachedObjectUrl, deleteBlobs, getBlob, getBlobUrl, isBlobStorageKey, putBlob, putBlobAt, revokeObjectUrl } from "@/storage/blob-store";
+import { deleteThumbsForBlobKeys, ensureThumbnails } from "@/storage/thumbs";
 
 export type UploadedImage = {
     url: string;
@@ -14,39 +13,53 @@ export type UploadedImage = {
     mimeType: string;
 };
 
-const store = localforage.createInstance({ name: "infinite-canvas", storeName: "image_files" });
-const objectUrls = new Map<string, string>();
-
+/**
+ * Stores an image as a content-addressed blob, returns a stable object URL and schedules
+ * thumbnail generation. Uploading the same bytes twice reuses the same key and blob.
+ */
 export async function uploadImage(input: string | Blob): Promise<UploadedImage> {
-    const blob = typeof input === "string" ? await (await fetch(proxyRemoteMediaUrl(input))).blob() : input;
-    const storageKey = `image:${nanoid()}`;
-    await store.setItem(storageKey, blob);
-    const url = URL.createObjectURL(blob);
-    objectUrls.set(storageKey, url);
+    const blob = typeof input === "string" ? await fetchImageBlob(input) : input;
+    const stored = await putBlob(blob);
+    const url = createCachedObjectUrl(stored.key, blob);
+    void ensureThumbnails(stored.key, blob);
     const meta = await readImageMeta(url);
-    return { url, storageKey, width: meta.width, height: meta.height, bytes: blob.size, mimeType: blob.type || meta.mimeType };
+    return { url, storageKey: stored.key, width: meta.width, height: meta.height, bytes: blob.size, mimeType: blob.type || meta.mimeType };
+}
+
+/**
+ * Reads an image source (data URL, object URL or remote URL) into a Blob.
+ *
+ * A data URL whose payload is not actually an image, and a remote image served without CORS
+ * headers, both reject with an opaque "Failed to fetch". That text would otherwise reach the
+ * canvas verbatim and be indistinguishable from an unreachable server, so the failure is named
+ * here, where the cause is still known.
+ */
+async function fetchImageBlob(source: string): Promise<Blob> {
+    let response: Response;
+    try {
+        response = await fetch(proxyRemoteMediaUrl(source));
+    } catch {
+        throw new Error(i18n.t("common.imageFetchFailed"));
+    }
+    if (!response.ok) throw new Error(i18n.t("common.imageFetchFailed"));
+    const blob = await response.blob();
+    // An empty body would still be stored and then render as a permanently broken node.
+    if (!blob.size) throw new Error(i18n.t("common.imageFetchFailed"));
+    return blob;
 }
 
 export async function resolveImageUrl(storageKey?: string, fallback = "") {
-    if (!storageKey) return fallback;
-    const cached = objectUrls.get(storageKey);
-    if (cached) return cached;
-    const blob = await store.getItem<Blob>(storageKey);
-    if (!blob) return fallback;
-    const url = URL.createObjectURL(blob);
-    objectUrls.set(storageKey, url);
-    return url;
+    const url = await getBlobUrl(storageKey);
+    return url || fallback;
 }
 
 export async function getImageBlob(storageKey: string) {
-    return store.getItem<Blob>(storageKey);
+    return getBlob(storageKey);
 }
 
 export async function setImageBlob(storageKey: string, blob: Blob) {
-    await store.setItem(storageKey, blob);
-    const url = URL.createObjectURL(blob);
-    objectUrls.set(storageKey, url);
-    return url;
+    await putBlobAt(storageKey, blob);
+    return createCachedObjectUrl(storageKey, blob);
 }
 
 export async function imageToDataUrl(image: { url?: string; dataUrl?: string; storageKey?: string }) {
@@ -56,29 +69,22 @@ export async function imageToDataUrl(image: { url?: string; dataUrl?: string; st
 }
 
 export async function deleteStoredImages(keys: Iterable<string>) {
-    await Promise.all(
-        Array.from(new Set(keys)).map(async (key) => {
-            const url = objectUrls.get(key);
-            if (url) URL.revokeObjectURL(url);
-            objectUrls.delete(key);
-            await store.removeItem(key);
-        }),
-    );
-}
-
-export async function cleanupUnusedImages(usedData: unknown) {
-    const usedKeys = collectImageStorageKeys(usedData);
-    const unused: string[] = [];
-    await store.iterate((_value, key) => {
-        if (!usedKeys.has(key)) unused.push(key);
-    });
-    await deleteStoredImages(unused);
+    const list = Array.from(new Set(keys));
+    for (const key of list) revokeObjectUrl(key);
+    await Promise.all([deleteBlobs(list), deleteThumbsForBlobKeys(list)]);
 }
 
 export function collectImageStorageKeys(value: unknown, keys = new Set<string>()) {
+    return collectBlobKeys(value, keys);
+}
+
+function collectBlobKeys(value: unknown, keys: Set<string>) {
     if (!value || typeof value !== "object") return keys;
-    if ("storageKey" in value && typeof value.storageKey === "string" && value.storageKey.startsWith("image:")) keys.add(value.storageKey);
-    Object.values(value).forEach((item) => (Array.isArray(item) ? item.forEach((child) => collectImageStorageKeys(child, keys)) : collectImageStorageKeys(item, keys)));
+    if ("storageKey" in value && isBlobStorageKey((value as { storageKey?: string }).storageKey)) keys.add((value as { storageKey: string }).storageKey);
+    for (const item of Object.values(value)) {
+        if (Array.isArray(item)) item.forEach((child) => collectBlobKeys(child, keys));
+        else collectBlobKeys(item, keys);
+    }
     return keys;
 }
 

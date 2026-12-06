@@ -243,6 +243,9 @@ function readAxiosError(error: unknown, fallback: string) {
         if (!error.response) {
             const url = typeof error.config?.url === "string" ? error.config.url : "";
             const hint = url ? `\n${url}` : "";
+            if (url.includes("/api-proxy")) {
+                return `${apiText("networkFailed")}${hint}`;
+            }
             return error.code === "ERR_NETWORK" ? `${apiText("corsRequired")}${hint}` : `${apiText("networkFailed")}${hint}`;
         }
         const responseData = error.response?.data;

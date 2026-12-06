@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { App, Button, Empty, Input, Popconfirm, Select, Spin, Tag } from "antd";
 import { useQuery } from "@tanstack/react-query";
-import { BookOpen, Check, ChevronRight, Clapperboard, Download, Eye, FileText, History as HistoryIcon, Image as ImageIcon, ListChecks, Music2, Plus, Search, Settings2, Square, Trash2, Type, Video } from "lucide-react";
+import { BookOpen, Check, ChevronRight, Clapperboard, Download, Eye, FileText, History as HistoryIcon, Image as ImageIcon, ListChecks, Music2, PenTool, Plus, Search, Settings2, Square, Trash2, Type, Video } from "lucide-react";
 import { motion } from "motion/react";
 import { useTranslation } from "react-i18next";
 
@@ -11,13 +11,15 @@ import { getNodeDefinition } from "@/lib/canvas/node-registry";
 import { cn } from "@/lib/utils";
 import { uploadMediaFile } from "@/services/file-storage";
 import { resolveImageUrl, uploadImage } from "@/services/image-storage";
+import { useAssetPreview, useImageSource, useInView } from "@/hooks/use-blob-preview";
+import { THUMB_SIZE, resolveThumbUrl } from "@/storage/thumbs";
 import { useAssetStore, type Asset, type AssetKind } from "@/stores/use-asset-store";
 import { useGenerationHistoryStore, type GenerationHistoryRecord } from "@/stores/canvas/use-generation-history-store";
 import { CANVAS_SIDE_PANEL_MAX_WIDTH, CANVAS_SIDE_PANEL_MIN_WIDTH, CANVAS_SIDE_PANEL_MOTION_MS, useCanvasSidePanelStore } from "@/stores/use-canvas-side-panel-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 
-import type { InsertAssetPayload } from "./asset-picker-modal";
+import { buildInsertPayload, type InsertAssetPayload } from "./asset-picker-modal";
 
 const PANEL_MOTION_SECONDS = CANVAS_SIDE_PANEL_MOTION_MS / 1000;
 const PANEL_EASE = [0.22, 1, 0.36, 1] as const;
@@ -40,6 +42,7 @@ const NODE_TYPE_ICON: Record<string, typeof Square> = {
     [CanvasNodeType.Config]: Settings2,
     [CanvasNodeType.Group]: Square,
     [CanvasNodeType.Director]: Clapperboard,
+    [CanvasNodeType.Board]: PenTool,
 };
 
 const STATUS_COLOR: Record<string, string> = {
@@ -215,7 +218,7 @@ function CanvasNodesTab({ nodes, selectedNodeIds, onFocusNode, onPreviewNode, th
                                     <button type="button" onClick={() => (selectMode ? toggleChecked(node.id) : onFocusNode(node.id))} className="flex min-w-0 flex-1 items-center gap-3 px-2 py-2 text-left" title={selectMode ? undefined : t("canvas.sidePanel.focusNode")}>
                                         {selectMode ? <CheckMark checked={isChecked} theme={theme} /> : null}
                                         <span className="grid size-10 shrink-0 place-items-center overflow-hidden rounded-md">
-                                            {isImage ? <img src={node.metadata!.content} alt={node.title} className="size-full object-cover" /> : <Icon className="size-5 opacity-60" />}
+                                            {isImage ? <NodeListThumb node={node} /> : <Icon className="size-5 opacity-60" />}
                                         </span>
                                         <span className="min-w-0 flex-1 space-y-0.5">
                                             <span className="block truncate text-sm font-medium leading-snug">{node.title || getNodeDefinition(node.type)?.title || t("canvas.node.untitled")}</span>
@@ -277,12 +280,6 @@ const ASSET_GROUPS: { kind: AssetKind; icon: typeof Square }[] = [
     { kind: "video", icon: Video },
     { kind: "text", icon: FileText },
 ];
-
-function buildInsertPayload(asset: Asset): InsertAssetPayload {
-    if (asset.kind === "text") return { kind: "text", content: asset.data.content, title: asset.title };
-    if (asset.kind === "video") return { kind: "video", url: asset.data.url, storageKey: asset.data.storageKey, title: asset.title, width: asset.data.width, height: asset.data.height };
-    return { kind: "image", dataUrl: asset.data.dataUrl, storageKey: asset.data.storageKey, title: asset.title };
-}
 
 const CanvasAssetsTab = memo(function CanvasAssetsTab({ onInsert, theme }: { onInsert: (payload: InsertAssetPayload) => void; theme: CanvasTheme }) {
     const { message } = App.useApp();
@@ -401,39 +398,68 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({ onInsert, theme }: { onI
 
 function AssetCard({ asset, theme, onInsert, onRemove }: { asset: Asset; theme: CanvasTheme; onInsert: () => void; onRemove: () => void }) {
     const { t } = useTranslation();
+
+    const handleDragStart = (e: React.DragEvent<HTMLDivElement>) => {
+        const payload = buildInsertPayload(asset);
+        e.dataTransfer.setData("application/infinite-canvas-asset", JSON.stringify(payload));
+        e.dataTransfer.effectAllowed = "copy";
+        if (payload.kind === "text") {
+            e.dataTransfer.setData("text/plain", payload.content);
+        } else if (payload.kind === "video") {
+            e.dataTransfer.setData("text/uri-list", payload.url);
+            e.dataTransfer.setData("text/plain", payload.url);
+        } else if (payload.kind === "image") {
+            e.dataTransfer.setData("text/uri-list", payload.dataUrl);
+            e.dataTransfer.setData("text/plain", payload.dataUrl);
+        }
+    };
+
     return (
-        <div className="group relative aspect-square overflow-hidden rounded-xl border transition duration-200 hover:-translate-y-0.5 hover:shadow-lg" style={{ borderColor: theme.node.stroke, background: theme.node.panel }}>
+        <div
+            draggable
+            onDragStart={handleDragStart}
+            className="group relative aspect-square cursor-grab overflow-hidden rounded-xl border transition duration-200 hover:-translate-y-0.5 hover:shadow-lg active:cursor-grabbing select-none"
+            style={{ borderColor: theme.node.stroke, background: theme.node.panel }}
+        >
             <AssetCover asset={asset} />
-            <div className="absolute inset-0 flex items-center justify-center gap-2.5 opacity-0 transition duration-200 group-hover:opacity-100">
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center gap-2.5 bg-black/20 opacity-0 transition duration-200 group-hover:opacity-100">
                 <button
                     type="button"
-                    onClick={onInsert}
-                    className="grid size-8 place-items-center rounded-full bg-white/90 text-stone-700 shadow-sm backdrop-blur transition hover:bg-white hover:text-stone-900 dark:bg-black/60 dark:text-stone-100 dark:hover:bg-black/80"
+                    onClick={(e) => {
+                        e.stopPropagation();
+                        onInsert();
+                    }}
+                    className="pointer-events-auto grid size-8 cursor-pointer place-items-center rounded-full bg-white/90 text-stone-700 shadow-sm backdrop-blur transition hover:bg-white hover:text-stone-900 dark:bg-black/60 dark:text-stone-100 dark:hover:bg-black/80"
                     aria-label={t("canvas.sidePanel.inserted")}
                 >
                     <Plus className="size-4" />
                 </button>
-                <Popconfirm title={t("canvas.sidePanel.removeAssetTitle")} okText={t("canvas.sidePanel.remove")} cancelText={t("common.cancel")} okButtonProps={{ danger: true }} onConfirm={onRemove}>
-                    <button
-                        type="button"
-                        className="grid size-8 place-items-center rounded-full bg-white/90 text-stone-700 shadow-sm backdrop-blur transition hover:bg-white hover:text-red-500 dark:bg-black/60 dark:text-stone-100 dark:hover:bg-black/80 dark:hover:text-red-400"
-                        aria-label={t("canvas.sidePanel.removeAsset")}
-                    >
-                        <Trash2 className="size-4" />
-                    </button>
-                </Popconfirm>
+                <div className="pointer-events-auto">
+                    <Popconfirm title={t("canvas.sidePanel.removeAssetTitle")} okText={t("canvas.sidePanel.remove")} cancelText={t("common.cancel")} okButtonProps={{ danger: true }} onConfirm={onRemove}>
+                        <button
+                            type="button"
+                            onClick={(e) => e.stopPropagation()}
+                            className="grid size-8 cursor-pointer place-items-center rounded-full bg-white/90 text-stone-700 shadow-sm backdrop-blur transition hover:bg-white hover:text-red-500 dark:bg-black/60 dark:text-stone-100 dark:hover:bg-black/80 dark:hover:text-red-400"
+                            aria-label={t("canvas.sidePanel.removeAsset")}
+                        >
+                            <Trash2 className="size-4" />
+                        </button>
+                    </Popconfirm>
+                </div>
             </div>
         </div>
     );
 }
 
 function AssetCover({ asset }: { asset: Asset }) {
-    if (asset.kind === "text") return <div className="size-full overflow-hidden whitespace-pre-wrap break-words p-2.5 text-[11px] leading-snug opacity-80">{asset.data.content}</div>;
+    const preview = useAssetPreview(asset, THUMB_SIZE.grid);
+    if (asset.kind === "text") return <div className="pointer-events-none size-full select-none overflow-hidden whitespace-pre-wrap break-words p-2.5 text-[11px] leading-snug opacity-80">{asset.data.content}</div>;
     if (asset.kind === "video") {
-        if (asset.coverUrl) return <img src={asset.coverUrl} alt="" className="size-full object-cover transition duration-300 group-hover:scale-[1.04]" />;
-        return <video src={`${asset.data.url}#t=0.1`} muted playsInline preload="metadata" className="size-full object-cover transition duration-300 group-hover:scale-[1.04]" />;
+        if (asset.coverUrl) return <img src={asset.coverUrl} alt="" draggable={false} className="pointer-events-none size-full select-none object-cover transition duration-300 group-hover:scale-[1.04]" />;
+        const videoUrl = preview || asset.data.url;
+        return <video src={videoUrl ? videoUrl + "#t=0.1" : ""} muted playsInline preload="metadata" className="pointer-events-none size-full select-none object-cover transition duration-300 group-hover:scale-[1.04]" />;
     }
-    return <img src={asset.coverUrl || asset.data.dataUrl} alt="" className="size-full object-cover transition duration-300 group-hover:scale-[1.04]" />;
+    return <img src={preview || asset.coverUrl || asset.data.dataUrl} alt="" draggable={false} className="pointer-events-none size-full select-none object-cover transition duration-300 group-hover:scale-[1.04]" />;
 }
 
 // ---------------------------------------------------------------------------
@@ -484,7 +510,7 @@ const CanvasHistoryTab = memo(function CanvasHistoryTab({ theme }: { theme: Canv
                             <div key={record.id} className="rounded-xl border p-2.5" style={{ borderColor: theme.node.stroke, background: theme.node.panel }}>
                                 <div className="grid grid-cols-3 gap-1.5">
                                     {record.images.slice(0, 6).map((image) => (
-                                        <HistoryThumb key={image.storageKey} storageKey={image.storageKey} theme={theme} />
+                                        <HistoryThumb key={image.storageKey} storageKey={image.storageKey} prompt={record.prompt} theme={theme} />
                                     ))}
                                 </div>
                                 <p className="mt-2 line-clamp-2 text-xs leading-5 opacity-75">{record.prompt}</p>
@@ -511,17 +537,62 @@ const CanvasHistoryTab = memo(function CanvasHistoryTab({ theme }: { theme: Canv
     );
 });
 
-function HistoryThumb({ storageKey, theme }: { storageKey: string; theme: CanvasTheme }) {
+/**
+ * 40px list slot. Resolves the 256px thumbnail instead of the node's full-size blob so opening
+ * the panel does not decode one full-resolution bitmap per listed node.
+ */
+function NodeListThumb({ node }: { node: CanvasNodeData }) {
+    const [ref, inView] = useInView<HTMLSpanElement>();
+    const storageKey = node.metadata?.storageKey || node.metadata?.images?.[0]?.storageKey;
+    const { src } = useImageSource(storageKey, node.metadata?.content || "", THUMB_SIZE.grid, inView);
+    return (
+        <span ref={ref} className="grid size-10 shrink-0 place-items-center overflow-hidden rounded-md">
+            {inView && src ? <img src={src} alt={node.title} loading="lazy" decoding="async" className="size-full object-cover" /> : null}
+        </span>
+    );
+}
+
+function HistoryThumb({ storageKey, prompt, theme }: { storageKey: string; prompt?: string; theme: CanvasTheme }) {
     const [url, setUrl] = useState("");
+    const [thumbRef, thumbInView] = useInView<HTMLDivElement>();
     useEffect(() => {
+        if (!thumbInView) return;
         let alive = true;
-        void resolveImageUrl(storageKey).then((resolved) => {
+        void (async () => {
+            const thumb = await resolveThumbUrl(storageKey, THUMB_SIZE.grid);
+            const resolved = thumb || (await resolveImageUrl(storageKey));
             if (alive && resolved) setUrl(resolved);
-        });
+        })();
         return () => {
             alive = false;
         };
-    }, [storageKey]);
-    if (!url) return <div className="aspect-square rounded-lg" style={{ background: theme.toolbar.itemHover }} />;
-    return <img src={url} alt="" className="aspect-square w-full rounded-lg object-cover" loading="lazy" />;
+    }, [storageKey, thumbInView]);
+    return (
+        <div ref={thumbRef} className="aspect-square w-full overflow-hidden rounded-lg">
+            {url ? (
+                <img
+                    src={url}
+                    alt=""
+                    draggable
+                    onDragStart={(e) => {
+                        const payload: InsertAssetPayload = {
+                            kind: "image",
+                            dataUrl: "",
+                            storageKey,
+                            title: prompt?.slice(0, 32) || "Generated Image",
+                        };
+                        e.dataTransfer.setData("application/infinite-canvas-asset", JSON.stringify(payload));
+                        e.dataTransfer.effectAllowed = "copy";
+                        e.dataTransfer.setData("text/uri-list", url);
+                        e.dataTransfer.setData("text/plain", url);
+                    }}
+                    className="size-full cursor-grab object-cover active:cursor-grabbing select-none"
+                    loading="lazy"
+                    decoding="async"
+                />
+            ) : (
+                <div className="size-full" style={{ background: theme.toolbar.itemHover }} />
+            )}
+        </div>
+    );
 }

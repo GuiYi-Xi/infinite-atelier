@@ -3,12 +3,13 @@ import axios from "axios";
 import i18n from "@/i18n";
 import { buildApiUrl, resolveModelRequestConfig, resolveModelScript, type AiConfig, type ModelChannel } from "@/stores/use-config-store";
 import { proxyApiUrl } from "@/lib/api-proxy";
+import { collectChatImageCandidates, isRecord, parseImageReference, resolveImageEntry, sniffImageMime } from "@/lib/image-payload";
 import { normalizePluginImages, runModelPlugin } from "./model-plugin";
 import { nanoid } from "nanoid";
 import { dataUrlToFile } from "@/lib/image-utils";
 import { buildImageReferencePromptText } from "@/lib/image-reference-prompt";
 import { imageToDataUrl } from "@/services/image-storage";
-import type { ReferenceImage } from "@/types/image";
+import type { GeneratedImage, ReferenceImage } from "@/types/image";
 
 const apiText = (key: string, options?: Record<string, unknown>) => i18n.t(`apiErrors.${key}`, options);
 
@@ -24,10 +25,7 @@ type ResponseToolCall = {
     thoughtSignature?: string;
 };
 
-type ResponseInputMessage =
-    | AiTextMessage
-    | { type: "function_call"; call_id: string; name: string; arguments: string; thoughtSignature?: string }
-    | { role: "tool"; tool_call_id: string; content: string };
+type ResponseInputMessage = AiTextMessage | { type: "function_call"; call_id: string; name: string; arguments: string; thoughtSignature?: string } | { role: "tool"; tool_call_id: string; content: string };
 
 type ResponseFunctionTool = {
     type: "function";
@@ -47,10 +45,7 @@ type ToolResponseResult = {
 type ToolChoice = "auto" | "required" | { type: "function"; name: string };
 type ResponseMessageContent = AiTextMessage["content"] | string;
 type ResponseInputContent = { type: "input_text"; text: string } | { type: "input_image"; image_url: string };
-type ResponseInputItem =
-    | { role: "system" | "user" | "assistant"; content: string | ResponseInputContent[] }
-    | { type: "function_call"; call_id: string; name: string; arguments: string }
-    | { type: "function_call_output"; call_id: string; output: string };
+type ResponseInputItem = { role: "system" | "user" | "assistant"; content: string | ResponseInputContent[] } | { type: "function_call"; call_id: string; name: string; arguments: string } | { type: "function_call_output"; call_id: string; output: string };
 type ResponseApiToolDefinition = {
     type: "function";
     name: string;
@@ -58,9 +53,7 @@ type ResponseApiToolDefinition = {
     parameters: Record<string, unknown>;
     strict?: boolean;
 };
-type ResponseApiOutputItem =
-    | { type?: "message"; content?: Array<{ type?: string; text?: string }> }
-    | { type?: "function_call"; id?: string; call_id?: string; name?: string; arguments?: string };
+type ResponseApiOutputItem = { type?: "message"; content?: Array<{ type?: string; text?: string }> } | { type?: "function_call"; id?: string; call_id?: string; name?: string; arguments?: string };
 type ResponseApiPayload = {
     id?: string;
     output?: ResponseApiOutputItem[];
@@ -275,44 +268,196 @@ function supportsGeminiImageSize(model: string) {
     return value.includes("gemini-3") || value.includes("3.1") || value.includes("3-pro");
 }
 
-function resolveImageDataUrl(item: Record<string, unknown>) {
-    if (typeof item.b64_json === "string" && item.b64_json) {
-        return `data:image/png;base64,${item.b64_json}`;
+/** Compact, human-readable summary of an unexpected response body (for the error message / console). */
+function describeUnknownResponse(value: unknown): string {
+    if (Array.isArray(value)) {
+        const sample = value.slice(0, 3).map((item) => {
+            if (typeof item === "string") return `"${item.slice(0, 36)}${item.length > 36 ? "…" : ""}"`;
+            if (!isRecord(item)) return String(item);
+            const keys = Object.keys(item);
+            return `{${keys.slice(0, 6).join(", ")}${keys.length > 6 ? ", …" : ""}}`;
+        });
+        return `array(${value.length}) [${sample.join(", ")}${value.length > 3 ? ", …" : ""}]`;
     }
-    if (typeof item.url === "string" && item.url) {
-        return item.url;
+    if (typeof value === "string") return `string(${value.length}) ${JSON.stringify(value.slice(0, 120))}`;
+    if (isRecord(value)) {
+        const keys = Object.keys(value);
+        return keys.length > 12 ? `object(${keys.length} keys) [${keys.slice(0, 8).join(", ")}, …]` : `object {${keys.join(", ")}}`;
     }
-    return null;
+    return String(value);
 }
 
-function parseImagePayload(payload: ImageApiResponse) {
-    if (typeof payload.code === "number" && payload.code !== 0) {
-        throw new Error(payload.msg || apiText("requestFailed"));
-    }
-    // Support data, images, and results response fields used by different APIs.
-    const imageList = payload.data
-        || (payload as Record<string, unknown>).images as Array<Record<string, unknown>> | undefined
-        || (payload as Record<string, unknown>).results as Array<Record<string, unknown>> | undefined
-        || [];
-    const images =
-        imageList
-            .map(resolveImageDataUrl)
-            .filter((value): value is string => Boolean(value))
-            .map((dataUrl) => ({ id: nanoid(), dataUrl }));
+function toImageItems(list: unknown[]): GeneratedImage[] {
+    return list
+        .map((entry) => resolveImageEntry(entry))
+        .filter((dataUrl): dataUrl is string => Boolean(dataUrl))
+        .map((dataUrl) => ({ id: nanoid(), dataUrl }));
+}
 
-    if (images.length === 0) {
-        // Check whether the response contains data in an unrecognized format.
-        const rawKeys = Object.keys(payload).filter((k) => k !== "code" && k !== "msg" && k !== "error");
-        throw new Error(rawKeys.length > 0
-            ? apiText("unknownImageResponse", { fields: rawKeys.join(", ") })
-            : apiText("noImageReturned"));
+/** Envelope keys that never carry an image; excluded when deciding whether a response was understood. */
+const ENVELOPE_KEYS = new Set(["code", "msg", "error"]);
+
+/** Real relays need at most two unwraps of double-encoded JSON, so this is generous. */
+const MAX_TEXT_UNWRAP_DEPTH = 3;
+
+/**
+ * Normalizes every shape a gateway uses for a successful image response.
+ *
+ * Anything that cannot be read as an image becomes an error instead of a half-usable value: the
+ * caller cannot tell a broken reference from a working one, so failing here is the only way the
+ * user gets an actionable message rather than an image node that never renders.
+ */
+function parseImagePayload(payload: unknown): GeneratedImage[] {
+    // Some gateways return a JSON-encoded string body (double-encoded JSON) - unwrap it first.
+    if (typeof payload === "string") return parseImageText(payload);
+
+    // Some endpoints return the image list as a bare JSON array.
+    if (Array.isArray(payload)) {
+        const images = toImageItems(payload);
+        if (images.length) return images;
+        throw new Error(apiText("unknownImageResponse", { details: describeUnknownResponse(payload) }));
     }
 
-    return images;
+    if (isRecord(payload)) {
+        if (typeof payload.code === "number" && payload.code !== 0) {
+            throw new Error(String(payload.msg || "") || apiText("requestFailed"));
+        }
+        // An error envelope has to be recognised before the image fields are read, otherwise a
+        // rejected request that also carries an empty data[] is reported as "no image returned".
+        const apiError = readApiErrorMessage(payload.error);
+        if (apiError) throw new Error(apiError);
+
+        const images = readImageList(payload);
+        if (images.length) return images;
+
+        // Chat-style relays answer with a completion envelope and put the image in the message
+        // text, so this is checked after the explicit image fields have had their chance.
+        const chatImages = toImageItems(collectChatImageCandidates(payload));
+        if (chatImages.length) return chatImages;
+
+        if (Object.keys(payload).some((key) => !ENVELOPE_KEYS.has(key))) {
+            console.warn("[infinite-atelier] unexpected image response:", describeUnknownResponse(payload));
+            throw new Error(apiText("unknownImageResponse", { details: describeUnknownResponse(payload) }));
+        }
+        throw new Error(apiText("noImageReturned"));
+    }
+
+    throw new Error(apiText("noImageReturned"));
+}
+
+/**
+ * Handles the string forms of a response body: a bare image reference, a JSON document encoded as
+ * a string, or a plain-text error message. Nesting is bounded so a malformed gateway cannot drive
+ * unbounded recursion.
+ */
+function parseImageText(text: string, depth = 0): GeneratedImage[] {
+    const reference = parseImageReference(text);
+    if (reference) return [{ id: nanoid(), dataUrl: reference }];
+    const trimmed = text.trim();
+    if (!trimmed) throw new Error(apiText("noImageReturned"));
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(trimmed);
+    } catch {
+        // Not JSON: a plain-text body, treat the text itself as the error message.
+        throw new Error(trimmed.slice(0, 300) || apiText("requestFailed"));
+    }
+    if (typeof parsed === "string") {
+        // The body is a JSON string wrapping another layer (some relays double-encode).
+        if (depth >= MAX_TEXT_UNWRAP_DEPTH) throw new Error(parsed.slice(0, 300) || apiText("requestFailed"));
+        return parseImageText(parsed, depth + 1);
+    }
+    return parseImagePayload(parsed);
+}
+
+/** Image entries live under data / images / results, sometimes nested inside an output envelope. */
+function readImageList(payload: Record<string, unknown>): GeneratedImage[] {
+    let list: unknown = pickImageFields(payload);
+    if (list === undefined) {
+        // Some task-style APIs return { output: [...] } or { output: { results/data/... } }.
+        if (Array.isArray(payload.output)) list = payload.output;
+        else if (isRecord(payload.output)) list = pickImageFields(payload.output);
+    }
+    // A single image returned as a bare string (URL / data URL / base64).
+    if (typeof list === "string") {
+        const reference = parseImageReference(list);
+        if (reference) return [{ id: nanoid(), dataUrl: reference }];
+        throw new Error(list.slice(0, 300) || apiText("noImageReturned"));
+    }
+    // Unwrap one level of nested containers, e.g. { data: { results: [...] } } or { data: { url: ... } }.
+    if (isRecord(list)) {
+        const nested = pickImageFields(list);
+        if (nested) list = nested;
+        else {
+            const single = resolveImageEntry(list);
+            if (single) return [{ id: nanoid(), dataUrl: single }];
+        }
+    }
+    return Array.isArray(list) ? toImageItems(list) : [];
+}
+
+function pickImageFields(source: Record<string, unknown>) {
+    return source.data ?? source.images ?? source.results;
+}
+
+function bytesToBase64(bytes: Uint8Array) {
+    const chunkSize = 0x8000;
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+        binary += String.fromCharCode(...Array.from(bytes.subarray(i, i + chunkSize)));
+    }
+    return btoa(binary);
+}
+
+/**
+ * Some gateways return the image body directly (binary) instead of OpenAI-style JSON, so the
+ * request uses responseType="arraybuffer": image magic bytes become a data URL, anything else is
+ * decoded as text and handed to the tolerant parser.
+ */
+function parseImageHttpResponse(response: { data: unknown; headers?: Record<string, unknown> }): GeneratedImage[] {
+    const contentType = typeof response.headers?.["content-type"] === "string" ? (response.headers["content-type"] as string).toLowerCase() : "";
+    const payload = response.data;
+    if (!(payload instanceof ArrayBuffer)) return parseImagePayload(payload);
+
+    const bytes = new Uint8Array(payload);
+    const mime = sniffImageMime(bytes);
+    if (mime) {
+        console.warn(`[infinite-atelier] binary image response: ${mime}, ${bytes.length} bytes (content-type: ${contentType})`);
+        return [{ id: nanoid(), dataUrl: `data:${mime};base64,${bytesToBase64(bytes)}` }];
+    }
+
+    const text = new TextDecoder().decode(bytes).trim();
+    // The body is not an image itself, so it is either a JSON document, a bare image reference or
+    // an error message. JSON is unambiguous and goes first; a bare reference and an error message
+    // are both plain text and can only be told apart by the parser, which is why the tolerant
+    // path is tried before the text is reported as a failure.
+    const parsed = tryParseJson(text);
+    if (typeof parsed === "string" || Array.isArray(parsed) || isRecord(parsed)) return parseImagePayload(parsed);
+    const reference = parseImageReference(text);
+    if (reference) return [{ id: nanoid(), dataUrl: reference }];
+    console.warn(`[infinite-atelier] non-JSON binary response: content-type=${contentType}, ${bytes.length} bytes, head=${JSON.stringify(Array.from(bytes.slice(0, 16)))}`);
+    throw new Error(text.slice(0, 300) || apiText("requestFailed"));
+}
+
+/** `undefined` means the text was not JSON at all, which callers must treat differently from `null`. */
+function tryParseJson(text: string): unknown {
+    try {
+        return JSON.parse(text);
+    } catch {
+        return undefined;
+    }
 }
 
 function readApiErrorMessage(value: unknown): string {
     if (!value) return "";
+    if (value instanceof ArrayBuffer || (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView(value))) {
+        try {
+            const text = new TextDecoder().decode(value).trim();
+            return readApiErrorMessage(text);
+        } catch {
+            return "";
+        }
+    }
     if (typeof value === "string") {
         // The value may be serialized JSON, such as error.message, or a plain-text error.
         try {
@@ -330,17 +475,8 @@ function readApiErrorMessage(value: unknown): string {
     if (typeof value !== "object") return "";
     const payload = value as { msg?: unknown; message?: unknown; error?: unknown; detail?: unknown };
     // error may be a string or an object containing a message.
-    const errorMsg =
-        typeof payload.error === "string"
-            ? payload.error
-            : (payload.error as { message?: unknown })?.message;
-    return (
-        readApiErrorMessage(payload.msg) ||
-        readApiErrorMessage(payload.message) ||
-        readApiErrorMessage(errorMsg) ||
-        readApiErrorMessage(payload.detail) ||
-        ""
-    );
+    const errorMsg = typeof payload.error === "string" ? payload.error : (payload.error as { message?: unknown })?.message;
+    return readApiErrorMessage(payload.msg) || readApiErrorMessage(payload.message) || readApiErrorMessage(errorMsg) || readApiErrorMessage(payload.detail) || "";
 }
 
 function readAxiosError(error: unknown, fallback: string) {
@@ -351,6 +487,9 @@ function readAxiosError(error: unknown, fallback: string) {
             // Chrome reports these as ERR_FAILED rather than ERR_NETWORK, so treat any response-less failure as a network/cors issue.
             const url = typeof error.config?.url === "string" ? error.config.url : "";
             const hint = url ? `\n${url}` : "";
+            if (url.includes("/api-proxy")) {
+                return `${apiText("networkFailed")}${hint}`;
+            }
             return error.code === "ERR_NETWORK" ? `${apiText("corsRequired")}${hint}` : `${apiText("networkFailed")}${hint}`;
         }
         const responseData = error.response?.data;
@@ -468,10 +607,6 @@ function parseToolResponse(payload: ResponseApiPayload): ToolResponseResult {
     return { content, toolCalls };
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return Boolean(value && typeof value === "object" && !Array.isArray(value));
-}
-
 function responseErrorMessage(value: unknown) {
     if (!isRecord(value)) return "";
     const error = isRecord(value.error) ? value.error : undefined;
@@ -578,12 +713,7 @@ async function requestStreamingResponse(config: AiConfig, body: Record<string, u
 }
 
 function toGeminiBody(config: AiConfig, messages: ResponseInputMessage[], extra?: Record<string, unknown>) {
-    const systemText = [
-        config.systemPrompt.trim(),
-        ...messages.flatMap((message) => (!("type" in message) && message.role === "system" ? [geminiTextContent(message.content)] : [])),
-    ]
-        .filter(Boolean)
-        .join("\n\n");
+    const systemText = [config.systemPrompt.trim(), ...messages.flatMap((message) => (!("type" in message) && message.role === "system" ? [geminiTextContent(message.content)] : []))].filter(Boolean).join("\n\n");
     const contents = toGeminiContents(messages.filter((message) => ("type" in message ? true : message.role !== "system")));
     return {
         contents,
@@ -643,10 +773,7 @@ function toGeminiToolOptions(tools: ResponseFunctionTool[], toolChoice: ToolChoi
         description: tool.function.description,
         parameters: tool.function.parameters,
     }));
-    const functionCallingConfig =
-        typeof toolChoice === "object"
-            ? { mode: "ANY", allowedFunctionNames: [toolChoice.name] }
-            : { mode: toolChoice === "required" ? "ANY" : "AUTO" };
+    const functionCallingConfig = typeof toolChoice === "object" ? { mode: "ANY", allowedFunctionNames: [toolChoice.name] } : { mode: toolChoice === "required" ? "ANY" : "AUTO" };
     return {
         tools: [{ functionDeclarations }],
         toolConfig: { functionCallingConfig },
@@ -800,7 +927,7 @@ export async function requestGeneration(config: AiConfig, prompt: string, option
     }
     const imageParams = resolveOpenAiImageParams(requestConfig, n);
     try {
-        const response = await axios.post<ImageApiResponse>(
+        const response = await axios.post<ArrayBuffer>(
             aiApiUrl(requestConfig, "/images/generations"),
             {
                 model: requestConfig.model,
@@ -810,9 +937,10 @@ export async function requestGeneration(config: AiConfig, prompt: string, option
             {
                 headers: aiHeaders(requestConfig, "application/json"),
                 signal: options?.signal,
+                responseType: "arraybuffer",
             },
         );
-        const images = parseImagePayload(response.data);
+        const images = await parseImageHttpResponse(response);
         return images;
     } catch (error) {
         throw new Error(readAxiosError(error, apiText("requestFailed")));
@@ -863,8 +991,8 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
     if (mask) formData.set("mask", dataUrlToFile(mask));
 
     try {
-        const response = await axios.post<ImageApiResponse>(aiApiUrl(requestConfig, "/images/edits"), formData, { headers: aiHeaders(requestConfig), signal: options?.signal });
-        const images = parseImagePayload(response.data);
+        const response = await axios.post<ArrayBuffer>(aiApiUrl(requestConfig, "/images/edits"), formData, { headers: aiHeaders(requestConfig), signal: options?.signal, responseType: "arraybuffer" });
+        const images = await parseImageHttpResponse(response);
         return images;
     } catch (error) {
         throw new Error(readAxiosError(error, apiText("requestFailed")));
@@ -897,11 +1025,19 @@ export async function requestImageQuestion(config: AiConfig, messages: AiTextMes
             if (answer === apiText("noContent")) onDelta(answer);
             return answer;
         }
-        const answer = (await requestStreamingResponse(requestConfig, {
-            model: requestConfig.model,
-            input: toResponseInput(withSystemMessage(requestConfig, messages)),
-            ...(requestConfig.reasoningEffort === "auto" ? {} : { reasoning: { effort: requestConfig.reasoningEffort } }),
-        }, onDelta, options)).content || apiText("noContent");
+        const answer =
+            (
+                await requestStreamingResponse(
+                    requestConfig,
+                    {
+                        model: requestConfig.model,
+                        input: toResponseInput(withSystemMessage(requestConfig, messages)),
+                        ...(requestConfig.reasoningEffort === "auto" ? {} : { reasoning: { effort: requestConfig.reasoningEffort } }),
+                    },
+                    onDelta,
+                    options,
+                )
+            ).content || apiText("noContent");
         if (answer === apiText("noContent")) onDelta(answer);
         return answer;
     } catch (error) {

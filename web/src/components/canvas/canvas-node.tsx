@@ -1,12 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { ChevronRight, Clapperboard, Copy, Group, Image as ImageIcon, Music2, Puzzle, RefreshCw, Star, Trash2, Video } from "lucide-react";
+import { ChevronRight, Clapperboard, Copy, Group, Image as ImageIcon, Images, LayoutGrid, Music2, Puzzle, RefreshCw, Star, Trash2, Video } from "lucide-react";
 
 import { canvasThemes } from "@/lib/canvas-theme";
+import { THUMB_SIZE, displayPixelsFor, thumbSizeForDisplay } from "@/storage/thumbs";
+import { useImageSource, useInView } from "@/hooks/use-blob-preview";
 import { formatBytes } from "@/lib/image-utils";
 import { getNodeDefinition } from "@/lib/canvas/node-registry";
+import { fitNodeSize } from "@/lib/canvas/canvas-node-size";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { CanvasResourceMentionTextarea } from "./canvas-resource-mention-textarea";
+import { CanvasBoardNodeContent } from "./nodes/canvas-board-node";
 import { CanvasNodeType, type CanvasNodeData, type CanvasNodeImage, type Position } from "@/types/canvas";
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { useTranslation } from "react-i18next";
@@ -45,6 +49,7 @@ type CanvasNodeProps = {
     onDuplicateBatchImage?: (node: CanvasNodeData, imageId: string) => void;
     onRetryBatchImage?: (node: CanvasNodeData, imageId: string) => void;
     onDeleteBatchImage?: (nodeId: string, imageId: string) => void;
+    onUnpackBatch?: (node: CanvasNodeData) => void;
     onRetry?: (node: CanvasNodeData) => void;
     onGenerateImage?: (node: CanvasNodeData) => void;
     onViewImage?: (node: CanvasNodeData, imageId?: string) => void;
@@ -54,6 +59,8 @@ type CanvasNodeProps = {
 type NodeContentRendererProps = {
     node: CanvasNodeData;
     theme: (typeof canvasThemes)[keyof typeof canvasThemes];
+    /** Canvas zoom factor, used to pick a thumbnail tier that matches the painted size. */
+    scale: number;
     isEditingContent: boolean;
     textareaRef: React.RefObject<HTMLTextAreaElement | null>;
     isBatchRoot: boolean;
@@ -70,8 +77,12 @@ type NodeContentRendererProps = {
     onDuplicateBatchImage?: (imageId: string) => void;
     onRetryBatchImage?: (imageId: string) => void;
     onDeleteBatchImage?: (imageId: string) => void;
+    onUnpackBatch?: () => void;
     onViewBatchImage?: (imageId: string) => void;
+    onImageNaturalSize?: (naturalWidth: number, naturalHeight: number) => void;
     groupChildCount: number;
+    isSelected?: boolean;
+    onMouseDown?: (event: React.MouseEvent, nodeId: string) => void;
 };
 
 export const CanvasNode = React.memo(function CanvasNode({
@@ -105,6 +116,7 @@ export const CanvasNode = React.memo(function CanvasNode({
     onDuplicateBatchImage,
     onRetryBatchImage,
     onDeleteBatchImage,
+    onUnpackBatch,
     onRetry,
     onGenerateImage,
     onViewImage,
@@ -117,7 +129,7 @@ export const CanvasNode = React.memo(function CanvasNode({
     const [isEditingContent, setIsEditingContent] = useState(false);
     const [isEditingTitle, setIsEditingTitle] = useState(false);
     const [titleDraft, setTitleDraft] = useState(data.title || "");
-    const hasImageContent = data.type === CanvasNodeType.Image && Boolean(data.metadata?.content);
+    const hasImageContent = data.type === CanvasNodeType.Image && Boolean(data.metadata?.content || data.metadata?.images?.some((img) => img.content));
     const hasVideoContent = data.type === CanvasNodeType.Video && Boolean(data.metadata?.content);
     const hasAudioContent = data.type === CanvasNodeType.Audio && Boolean(data.metadata?.content);
     const isGroup = data.type === CanvasNodeType.Group;
@@ -281,6 +293,44 @@ export const CanvasNode = React.memo(function CanvasNode({
         };
     }, [handleResizeMove, handleResizeUp]);
 
+    const handleImageNaturalSize = useCallback(
+        (naturalWidth: number, naturalHeight: number) => {
+            if (data.type !== CanvasNodeType.Image || data.metadata?.freeResize || resizeRef.current.isResizing) return;
+            const naturalRatio = naturalWidth / naturalHeight;
+            const currentRatio = data.width / data.height;
+            if (Math.abs(currentRatio - naturalRatio) > 0.01) {
+                const edge = Math.max(data.width, data.height);
+                const nextSize = fitNodeSize(naturalWidth, naturalHeight, edge, edge);
+                if (Math.abs(nextSize.width - data.width) > 1 || Math.abs(nextSize.height - data.height) > 1) {
+                    onResize(data.id, Math.round(nextSize.width), Math.round(nextSize.height), {
+                        x: Math.round(data.position.x + data.width / 2 - nextSize.width / 2),
+                        y: Math.round(data.position.y + data.height / 2 - nextSize.height / 2),
+                    });
+                }
+            }
+        },
+        [data.id, data.type, data.metadata?.freeResize, data.width, data.height, data.position.x, data.position.y, onResize],
+    );
+
+    useEffect(() => {
+        if (data.type !== CanvasNodeType.Image || data.metadata?.freeResize || resizeRef.current.isResizing) return;
+        const nw = data.metadata?.naturalWidth;
+        const nh = data.metadata?.naturalHeight;
+        if (!nw || !nh) return;
+        const naturalRatio = nw / nh;
+        const currentRatio = data.width / data.height;
+        if (Math.abs(currentRatio - naturalRatio) > 0.01) {
+            const edge = Math.max(data.width, data.height);
+            const nextSize = fitNodeSize(nw, nh, edge, edge);
+            if (Math.abs(nextSize.width - data.width) > 1 || Math.abs(nextSize.height - data.height) > 1) {
+                onResize(data.id, Math.round(nextSize.width), Math.round(nextSize.height), {
+                    x: Math.round(data.position.x + data.width / 2 - nextSize.width / 2),
+                    y: Math.round(data.position.y + data.height / 2 - nextSize.height / 2),
+                });
+            }
+        }
+    }, [data.id, data.type, data.width, data.height, data.position.x, data.position.y, data.metadata?.naturalWidth, data.metadata?.naturalHeight, data.metadata?.freeResize, onResize]);
+
     return (
         <div
             data-node-id={data.id}
@@ -340,7 +390,7 @@ export const CanvasNode = React.memo(function CanvasNode({
             )}
 
             <div
-                className="relative h-full w-full overflow-visible rounded-3xl border-2"
+                className="relative h-full w-full overflow-visible rounded-none border"
                 style={{
                     background: isGroup ? `${theme.toolbar.panel}66` : hasImageContent || hasVideoContent || transparentBg ? "transparent" : theme.node.fill,
                     borderColor: isGroup
@@ -357,7 +407,12 @@ export const CanvasNode = React.memo(function CanvasNode({
                                 ? "transparent"
                                 : theme.node.stroke,
                     borderStyle: isGroup ? "dashed" : "solid",
-                    boxShadow: isGroupDropTarget ? `0 0 0 2px ${selectionBlue}66, inset 0 0 0 999px ${selectionBlue}10` : isActive ? `0 0 0 1px ${selectionBlue}55` : isRelated ? `0 0 0 1px ${theme.node.muted}55, 0 18px 48px rgba(0,0,0,.14)` : undefined,
+                    borderWidth: 1,
+                    boxShadow: isGroupDropTarget
+                        ? `0 0 0 1px ${selectionBlue}66, inset 0 0 0 999px ${selectionBlue}10`
+                        : !isActive && isRelated
+                          ? `0 18px 48px rgba(0,0,0,.14)`
+                          : undefined,
                 }}
                 onMouseDown={(event) => onMouseDown(event, data.id)}
                 onDoubleClick={(event) => {
@@ -372,7 +427,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                 }}
             >
                 <div
-                    className={`relative flex h-full w-full items-center justify-center rounded-[inherit] ${isBatchRoot ? "overflow-visible" : "overflow-hidden"}`}
+                    className={`relative flex h-full w-full items-center justify-center rounded-none ${isBatchRoot ? "overflow-visible" : "overflow-hidden"}`}
                     style={
                         {
                             background: isGroup ? "transparent" : hasImageContent || hasVideoContent || transparentBg ? "transparent" : theme.node.fill,
@@ -383,6 +438,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                     <NodeContent
                         node={data}
                         theme={theme}
+                        scale={scale}
                         isEditingContent={isEditingContent}
                         textareaRef={textareaRef}
                         isBatchRoot={isBatchRoot}
@@ -399,12 +455,16 @@ export const CanvasNode = React.memo(function CanvasNode({
                         onDuplicateBatchImage={(imageId) => onDuplicateBatchImage?.(data, imageId)}
                         onRetryBatchImage={(imageId) => onRetryBatchImage?.(data, imageId)}
                         onDeleteBatchImage={(imageId) => onDeleteBatchImage?.(data.id, imageId)}
+                        onUnpackBatch={() => onUnpackBatch?.(data)}
                         onViewBatchImage={(imageId) => onViewImage?.(data, imageId)}
+                        onImageNaturalSize={handleImageNaturalSize}
                         groupChildCount={groupChildCount}
+                        isSelected={isSelected}
+                        onMouseDown={onMouseDown}
                     />
                 </div>
 
-                {showImageInfo && hasImageContent ? <ImageInfoBar node={data} /> : null}
+                {(showImageInfo !== false) && isSelected && hasImageContent ? <ImageInfoBar node={data} /> : null}
 
                 {!isGroup && !hasImageContent && !hasVideoContent && !hasAudioContent ? (
                     <div className="pointer-events-none absolute inset-x-0 bottom-0 h-12" style={{ background: `linear-gradient(to top, ${theme.canvas.background}66, transparent)` }} />
@@ -446,13 +506,26 @@ const nodeContentRenderers = {
     [CanvasNodeType.Audio]: AudioNodeContent,
     [CanvasNodeType.Group]: GroupNodeContent,
     [CanvasNodeType.Director]: DirectorNodeContent,
+    [CanvasNodeType.Board]: BoardNodeContent,
 } satisfies Record<CanvasNodeType, (props: NodeContentRendererProps) => ReactNode>;
+
+function BoardNodeContent(props: NodeContentRendererProps) {
+    return (
+        <CanvasBoardNodeContent
+            node={props.node}
+            theme={props.theme}
+            isSelected={props.isSelected}
+            onMouseDown={props.onMouseDown}
+            onContentChange={props.onContentChange}
+        />
+    );
+}
 
 function DirectorNodeContent({ theme }: NodeContentRendererProps) {
     const { t } = useTranslation();
     return (
         <div className="pointer-events-none flex h-full w-full flex-col items-center justify-center gap-2 p-4 text-center">
-            <span className="grid size-11 place-items-center rounded-2xl" style={{ background: theme.toolbar.activeBg, color: theme.node.muted }}>
+            <span className="grid size-11 place-items-center rounded-none" style={{ background: theme.toolbar.activeBg, color: theme.node.muted }}>
                 <Clapperboard className="size-5" />
             </span>
             <span className="text-sm font-semibold" style={{ color: theme.node.text }}>
@@ -468,15 +541,15 @@ function GroupNodeContent({ node, theme, groupChildCount }: NodeContentRendererP
     return (
         <div className="pointer-events-none flex h-full w-full flex-col p-4">
             <div className="flex items-center gap-2 text-sm font-semibold" style={{ color: theme.node.text }}>
-                <span className="grid size-8 place-items-center rounded-xl" style={{ background: theme.toolbar.activeBg, color: theme.node.muted }}>
+                <span className="grid size-8 place-items-center rounded-none" style={{ background: theme.toolbar.activeBg, color: theme.node.muted }}>
                     <Group className="size-4" />
                 </span>
                 <span>{t("canvas.node.group")}</span>
-                <span className="ml-auto rounded-full px-2 py-1 text-[11px] font-medium" style={{ background: theme.node.fill, color: theme.node.muted }}>
+                <span className="ml-auto rounded-none px-2 py-1 text-[11px] font-medium" style={{ background: theme.node.fill, color: theme.node.muted }}>
                     {t("canvas.node.nodeCount", { count: groupChildCount })}
                 </span>
             </div>
-            <div className="mt-3 flex-1 rounded-2xl border border-dashed" style={{ borderColor: theme.node.stroke, background: `${theme.node.fill}55` }} />
+            <div className="mt-3 flex-1 rounded-none border border-dashed" style={{ borderColor: theme.node.stroke, background: `${theme.node.fill}55` }} />
         </div>
     );
 }
@@ -491,20 +564,20 @@ function LoadingContent({ theme }: Pick<NodeContentRendererProps, "theme">) {
     );
 }
 
-function ErrorContent({ node, theme, onRetry }: Pick<NodeContentRendererProps, "node" | "theme" | "onRetry">) {
+function ErrorContent({ node, onRetry }: Pick<NodeContentRendererProps, "node" | "theme" | "onRetry">) {
     const { t } = useTranslation();
     return (
         <div className="flex max-w-[260px] flex-col items-center gap-3 px-5 text-center">
             <div className="text-xs leading-5 text-red-300">{node.metadata?.errorDetails || t("canvas.node.failed")}</div>
             <button
                 type="button"
-                className="inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition hover:scale-[1.02]"
-                style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }}
+                className="inline-flex h-7.5 items-center gap-1.5 rounded-lg border border-white/15 bg-black/60 px-3 text-xs font-medium text-white/90 shadow-[0_4px_16px_rgba(0,0,0,0.25)] backdrop-blur-md transition hover:scale-105 hover:bg-black/80 hover:text-white active:scale-95"
                 onClick={(event) => {
                     event.stopPropagation();
                     onRetry?.(node);
                 }}
                 onMouseDown={(event) => event.stopPropagation()}
+                onPointerDown={(event) => event.stopPropagation()}
             >
                 <RefreshCw className="size-3.5" />
                 {t("canvas.node.retry")}
@@ -533,7 +606,7 @@ function TextContent({ node, theme, isEditingContent, textareaRef, mentionRefere
         <div className="flex h-full w-full flex-col overflow-hidden pt-8">
             <button
                 type="button"
-                className="absolute right-3 top-3 z-20 inline-flex h-8 items-center gap-1 rounded-full border px-2.5 text-xs font-medium opacity-85 backdrop-blur-md transition hover:scale-[1.02] hover:opacity-100"
+                className="absolute right-3 top-3 z-20 inline-flex h-8 items-center gap-1 rounded-none border px-2.5 text-xs font-medium opacity-85 backdrop-blur-md transition hover:scale-[1.02] hover:opacity-100"
                 style={{ background: `${theme.toolbar.panel}dd`, borderColor: theme.node.stroke, color: theme.node.text }}
                 onClick={(event) => {
                     event.stopPropagation();
@@ -579,13 +652,16 @@ function ImageNodeContent(props: NodeContentRendererProps) {
     return (
         <ImageContent
             node={props.node}
+            scale={props.scale}
             batchExpanded={props.batchExpanded}
             onToggleBatch={props.onToggleBatch}
             onSetBatchPrimary={props.onSetBatchPrimary}
             onDuplicateBatchImage={props.onDuplicateBatchImage}
             onRetryBatchImage={props.onRetryBatchImage}
             onDeleteBatchImage={props.onDeleteBatchImage}
+            onUnpackBatch={props.onUnpackBatch}
             onViewBatchImage={props.onViewBatchImage}
+            onImageNaturalSize={props.onImageNaturalSize}
         />
     );
 }
@@ -594,7 +670,7 @@ function EmptyImageContent({ theme }: NodeContentRendererProps) {
     const { t } = useTranslation();
     return (
         <div className="flex h-full w-full flex-col items-center justify-center gap-3" style={{ color: theme.node.placeholder }}>
-            <div className="flex size-14 items-center justify-center rounded-2xl" style={{ background: theme.toolbar.activeBg }}>
+            <div className="flex size-14 items-center justify-center rounded-none" style={{ background: theme.toolbar.activeBg }}>
                 <ImageIcon className="size-6 opacity-30" />
             </div>
             <span className="text-[10px] tracking-[0.18em] opacity-50">{t("canvas.node.emptyImage")}</span>
@@ -604,29 +680,35 @@ function EmptyImageContent({ theme }: NodeContentRendererProps) {
 
 function VideoNodeContent({ node, theme }: NodeContentRendererProps) {
     const { t } = useTranslation();
-    if (!node.metadata?.content)
+    if (!node.metadata?.content) {
         return (
             <div className="flex h-full w-full flex-col items-center justify-center gap-3" style={{ color: theme.node.placeholder }}>
-                <Video className="size-7 opacity-35" />
-                <span className="text-sm">{t("canvas.node.emptyVideo")}</span>
+                <div className="flex size-14 items-center justify-center rounded-none" style={{ background: theme.toolbar.activeBg }}>
+                    <Video className="size-6 opacity-30" />
+                </div>
+                <span className="text-[10px] tracking-[0.18em] opacity-50">Empty Video</span>
             </div>
         );
-    return <video src={node.metadata.content} controls className="h-full w-full rounded-[18px] bg-black object-contain" data-canvas-no-zoom />;
+    }
+    return <video src={node.metadata.content} controls className="h-full w-full rounded-none bg-black object-contain" data-canvas-no-zoom />;
 }
 
 function AudioNodeContent({ node, theme }: NodeContentRendererProps) {
     const { t } = useTranslation();
-    if (!node.metadata?.content)
+    if (!node.metadata?.content) {
         return (
-            <div className="flex h-full w-full flex-col items-center justify-center gap-2" style={{ color: theme.node.placeholder }}>
-                <Music2 className="size-7 opacity-35" />
-                <span className="text-sm">{t("canvas.node.emptyAudio")}</span>
+            <div className="flex h-full w-full flex-col items-center justify-center gap-3" style={{ color: theme.node.placeholder }}>
+                <div className="flex size-14 items-center justify-center rounded-none" style={{ background: theme.toolbar.activeBg }}>
+                    <Music2 className="size-6 opacity-30" />
+                </div>
+                <span className="text-[10px] tracking-[0.18em] opacity-50">Empty Audio</span>
             </div>
         );
+    }
     return (
-        <div className="flex h-full w-full flex-col justify-center gap-3 px-4" style={{ background: theme.node.fill, color: theme.node.text }}>
-            <div className="flex min-w-0 items-center gap-2 text-sm opacity-70">
-                <Music2 className="size-4 shrink-0" />
+        <div className="flex h-full w-full flex-col justify-between p-4" style={{ background: theme.node.fill }}>
+            <div className="flex items-center gap-2 text-xs" style={{ color: theme.node.text }}>
+                <Music2 className="size-4 shrink-0" style={{ color: theme.node.activeStroke }} />
                 <span className="truncate">{t("canvas.node.audio")}</span>
             </div>
             <audio src={node.metadata.content} controls className="w-full" data-canvas-no-zoom />
@@ -636,22 +718,28 @@ function AudioNodeContent({ node, theme }: NodeContentRendererProps) {
 
 function ImageContent({
     node,
+    scale,
     batchExpanded,
     onToggleBatch,
     onSetBatchPrimary,
     onDuplicateBatchImage,
     onRetryBatchImage,
     onDeleteBatchImage,
+    onUnpackBatch,
     onViewBatchImage,
+    onImageNaturalSize,
 }: {
     node: CanvasNodeData;
+    scale: number;
     batchExpanded: boolean;
     onToggleBatch?: () => void;
     onSetBatchPrimary?: (imageId: string) => void;
     onDuplicateBatchImage?: (imageId: string) => void;
     onRetryBatchImage?: (imageId: string) => void;
     onDeleteBatchImage?: (imageId: string) => void;
+    onUnpackBatch?: () => void;
     onViewBatchImage?: (imageId: string) => void;
+    onImageNaturalSize?: (naturalWidth: number, naturalHeight: number) => void;
 }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const { t } = useTranslation();
@@ -661,6 +749,12 @@ function ImageContent({
     const primaryImageId = node.metadata?.primaryImageId || images[0]?.id;
     const primaryImage = images.find((image) => image.id === primaryImageId);
     const primaryContent = primaryImage?.content || node.metadata?.content;
+    const [frameRef, frameInView] = useInView<HTMLDivElement>();
+    // Decode only as many pixels as this node actually paints: without this a canvas of 200 nodes
+    // holds ~2 GB of 1280px bitmaps even when they are painted 80px wide.
+    const thumbSize = thumbSizeForDisplay(displayPixelsFor(scale, node.width));
+    const paintImage = frameInView && thumbSize > 0;
+    const { src: displaySrc, isThumb } = useImageSource(primaryImage?.storageKey || node.metadata?.storageKey, primaryContent || "", thumbSize || THUMB_SIZE.grid, paintImage);
 
     return (
         <BatchFrame batchCount={batchCount} batchExpanded={batchExpanded}>
@@ -673,6 +767,7 @@ function ImageContent({
                               node={node}
                               image={image}
                               index={index}
+                              scale={scale}
                               onView={() => onViewBatchImage?.(image.id)}
                               onSetPrimary={() => onSetBatchPrimary?.(image.id)}
                               onDuplicate={() => onDuplicateBatchImage?.(image.id)}
@@ -681,36 +776,68 @@ function ImageContent({
                           />
                       ))
                 : null}
-            <div className="h-full w-full overflow-hidden rounded-3xl">
+            <div ref={frameRef} className="h-full w-full overflow-hidden rounded-none">
                 {primaryContent ? (
-                    <img
-                        src={primaryContent}
-                        alt={node.title}
-                        draggable={false}
-                        onDragStart={(event) => event.preventDefault()}
-                        className={`pointer-events-none block h-full w-full select-none ${node.metadata?.freeResize ? "object-fill" : "object-contain"}`}
-                    />
+                    paintImage ? (
+                        <img
+                            src={displaySrc || primaryContent}
+                            alt={node.title}
+                            draggable={false}
+                            decoding="async"
+                            onDragStart={(event) => event.preventDefault()}
+                            onLoad={(event) => {
+                                // Thumbnails are scaled; never overwrite the original pixel dimensions with them.
+                                if (isThumb) return;
+                                const img = event.currentTarget;
+                                if (img.naturalWidth && img.naturalHeight) {
+                                    onImageNaturalSize?.(img.naturalWidth, img.naturalHeight);
+                                }
+                            }}
+                            className={`pointer-events-none block h-full w-full select-none ${node.metadata?.freeResize ? "object-fill" : "object-cover"}`}
+                        />
+                    ) : (
+                        <div className="h-full w-full" style={{ background: theme.node.fill }} />
+                    )
                 ) : (
                     <ImageSlotStatus image={primaryImage} />
                 )}
             </div>
             {primaryImage?.status === "error" ? <BatchImageFailureActions placement="left" onRetry={() => onRetryBatchImage?.(primaryImage.id)} onDelete={() => onDeleteBatchImage?.(primaryImage.id)} /> : null}
             {isBatchRoot ? (
-                <button
-                    type="button"
-                    className="absolute right-2.5 top-2.5 z-30 flex h-8 items-center justify-center gap-1.5 rounded-full border px-3 text-xs font-semibold shadow-[0_6px_18px_rgba(28,25,23,.16)] backdrop-blur-md transition hover:scale-[1.02]"
-                    style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.toolbar.activeText }}
-                    aria-label={batchExpanded ? t("canvas.node.batchExpanded") : t("canvas.node.batchCollapsed")}
-                    onClick={(event) => {
-                        event.stopPropagation();
-                        onToggleBatch?.();
-                    }}
-                    onMouseDown={(event) => event.stopPropagation()}
-                    onPointerDown={(event) => event.stopPropagation()}
-                >
-                    <span className="leading-none">{t("canvas.controls.images", { count: batchCount })}</span>
-                    <ChevronRight className={`size-3.5 opacity-80 transition-transform ${batchExpanded ? "rotate-90" : ""}`} />
-                </button>
+                <div className="absolute right-2.5 top-2.5 z-30 flex items-center gap-1.5">
+                    {onUnpackBatch ? (
+                        <button
+                            type="button"
+                            className="flex size-7.5 items-center justify-center rounded-lg border border-white/15 bg-black/60 text-white/90 shadow-[0_4px_16px_rgba(0,0,0,0.25)] backdrop-blur-md transition hover:scale-105 hover:bg-black/80 hover:text-white active:scale-95"
+                            title={t("canvas.node.unpackBatchTitle")}
+                            aria-label={t("canvas.node.unpackBatch")}
+                            onClick={(event) => {
+                                event.stopPropagation();
+                                onUnpackBatch();
+                            }}
+                            onMouseDown={(event) => event.stopPropagation()}
+                            onPointerDown={(event) => event.stopPropagation()}
+                        >
+                            <LayoutGrid className="size-3.5" />
+                        </button>
+                    ) : null}
+                    <button
+                        type="button"
+                        className="flex h-7.5 items-center justify-center gap-1.5 rounded-lg border border-white/15 bg-black/60 px-2.5 text-xs font-medium text-white/90 shadow-[0_4px_16px_rgba(0,0,0,0.25)] backdrop-blur-md transition hover:scale-105 hover:bg-black/80 hover:text-white active:scale-95"
+                        title={batchExpanded ? t("canvas.node.batchExpanded") : t("canvas.node.batchCollapsed")}
+                        aria-label={batchExpanded ? t("canvas.node.batchExpanded") : t("canvas.node.batchCollapsed")}
+                        onClick={(event) => {
+                            event.stopPropagation();
+                            onToggleBatch?.();
+                        }}
+                        onMouseDown={(event) => event.stopPropagation()}
+                        onPointerDown={(event) => event.stopPropagation()}
+                    >
+                        <Images className="size-3.5" />
+                        <span className="font-mono leading-none">{batchCount}</span>
+                        <ChevronRight className={`size-3 opacity-60 transition-transform duration-200 ${batchExpanded ? "rotate-90" : ""}`} />
+                    </button>
+                </div>
             ) : null}
         </BatchFrame>
     );
@@ -720,6 +847,7 @@ function ExpandedImageCard({
     node,
     image,
     index,
+    scale,
     onView,
     onSetPrimary,
     onDuplicate,
@@ -729,6 +857,7 @@ function ExpandedImageCard({
     node: CanvasNodeData;
     image: CanvasNodeImage;
     index: number;
+    scale: number;
     onView: () => void;
     onSetPrimary: () => void;
     onDuplicate: () => void;
@@ -737,6 +866,10 @@ function ExpandedImageCard({
 }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const { t } = useTranslation();
+    const [cardRef, cardInView] = useInView<HTMLDivElement>();
+    const thumbSize = thumbSizeForDisplay(displayPixelsFor(scale, node.width));
+    const paintImage = cardInView && thumbSize > 0;
+    const { src: displaySrc } = useImageSource(image.storageKey, image.content || "", thumbSize || THUMB_SIZE.grid, paintImage);
     const count = node.metadata?.images?.length || 0;
     const columns = Math.min(count, 4);
     const rows = Math.ceil(count / columns);
@@ -749,7 +882,8 @@ function ExpandedImageCard({
 
     return (
         <div
-            className="absolute z-20 overflow-hidden rounded-3xl border shadow-[0_18px_50px_rgba(28,25,23,.18)]"
+            ref={cardRef}
+            className="absolute z-20 overflow-hidden rounded-none border shadow-[0_18px_50px_rgba(28,25,23,.18)]"
             style={
                 {
                     left: x,
@@ -772,28 +906,44 @@ function ExpandedImageCard({
                 onView();
             }}
         >
-            {image.content ? <img src={image.content} alt={node.title} draggable={false} className="pointer-events-none h-full w-full select-none object-contain" /> : <ImageSlotStatus image={image} />}
             {image.content ? (
-                <div className="absolute inset-x-2 top-2 flex items-center gap-1">
+                paintImage ? (
+                    <img src={displaySrc || image.content} alt={node.title} draggable={false} decoding="async" className="pointer-events-none h-full w-full select-none object-cover" />
+                ) : (
+                    <div className="h-full w-full" style={{ background: theme.node.panel }} />
+                )
+            ) : (
+                <ImageSlotStatus image={image} />
+            )}
+            {image.content ? (
+                <div className="absolute right-2.5 top-2.5 z-30 flex items-center gap-1.5">
                     <button
                         type="button"
-                        className="flex h-8 min-w-0 flex-1 items-center justify-center gap-1 rounded-lg border px-1.5 text-[10px] font-medium shadow-[0_6px_18px_rgba(15,23,42,.16)] backdrop-blur-md transition hover:scale-[1.02]"
-                        style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.toolbar.activeText }}
+                        className="flex size-7.5 items-center justify-center rounded-lg border border-white/15 bg-black/60 text-white/90 shadow-[0_4px_16px_rgba(0,0,0,0.25)] backdrop-blur-md transition hover:scale-105 hover:bg-black/80 hover:text-white active:scale-95"
                         title={t("canvas.node.createCopy")}
-                        onClick={(event) => (event.stopPropagation(), onDuplicate())}
+                        aria-label={t("canvas.node.createCopy")}
+                        onClick={(event) => {
+                            event.stopPropagation();
+                            onDuplicate();
+                        }}
+                        onMouseDown={(event) => event.stopPropagation()}
+                        onPointerDown={(event) => event.stopPropagation()}
                     >
-                        <Copy className="size-3 shrink-0" />
-                        <span className="truncate">{t("canvas.node.createCopy")}</span>
+                        <Copy className="size-3.5" />
                     </button>
                     <button
                         type="button"
-                        className="flex h-8 min-w-0 flex-1 items-center justify-center gap-1 rounded-lg border px-1.5 text-[10px] font-medium shadow-[0_6px_18px_rgba(15,23,42,.16)] backdrop-blur-md transition hover:scale-[1.02]"
-                        style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.toolbar.activeText }}
+                        className="flex size-7.5 items-center justify-center rounded-lg border border-white/15 bg-black/60 text-white/90 shadow-[0_4px_16px_rgba(0,0,0,0.25)] backdrop-blur-md transition hover:scale-105 hover:bg-black/80 hover:text-white active:scale-95"
                         title={t("canvas.node.setPrimary")}
-                        onClick={(event) => (event.stopPropagation(), onSetPrimary())}
+                        aria-label={t("canvas.node.setPrimary")}
+                        onClick={(event) => {
+                            event.stopPropagation();
+                            onSetPrimary();
+                        }}
+                        onMouseDown={(event) => event.stopPropagation()}
+                        onPointerDown={(event) => event.stopPropagation()}
                     >
-                        <Star className="size-3 shrink-0" style={{ color: selectionBlue }} />
-                        <span className="truncate">{t("canvas.node.setPrimary")}</span>
+                        <Star className="size-3.5" />
                     </button>
                 </div>
             ) : null}
@@ -803,24 +953,31 @@ function ExpandedImageCard({
 }
 
 function BatchImageFailureActions({ placement, onRetry, onDelete }: { placement: "left" | "right"; onRetry: () => void; onDelete: () => void }) {
-    const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const { t } = useTranslation();
     return (
-        <div className={`absolute top-3 z-30 flex items-center gap-1.5 ${placement === "left" ? "left-3" : "right-3"}`}>
+        <div className={`absolute top-2.5 z-30 flex items-center gap-1.5 ${placement === "left" ? "left-2.5" : "right-2.5"}`}>
             <button
                 type="button"
-                className="flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium shadow-sm transition hover:scale-[1.02]"
-                style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }}
-                onClick={(event) => (event.stopPropagation(), onRetry())}
+                className="flex h-7.5 items-center justify-center gap-1.5 rounded-lg border border-white/15 bg-black/60 px-2.5 text-xs font-medium text-white/90 shadow-[0_4px_16px_rgba(0,0,0,0.25)] backdrop-blur-md transition hover:scale-105 hover:bg-black/80 hover:text-white active:scale-95"
+                onClick={(event) => {
+                    event.stopPropagation();
+                    onRetry();
+                }}
+                onMouseDown={(event) => event.stopPropagation()}
+                onPointerDown={(event) => event.stopPropagation()}
             >
                 <RefreshCw className="size-3.5" />
-                {t("canvas.node.retry")}
+                <span>{t("canvas.node.retry")}</span>
             </button>
             <button
                 type="button"
-                className="grid size-8 place-items-center rounded-lg border shadow-sm transition hover:scale-[1.02]"
-                style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }}
-                onClick={(event) => (event.stopPropagation(), onDelete())}
+                className="flex size-7.5 items-center justify-center rounded-lg border border-white/15 bg-black/60 text-white/90 shadow-[0_4px_16px_rgba(0,0,0,0.25)] backdrop-blur-md transition hover:scale-105 hover:bg-black/80 hover:text-white active:scale-95"
+                onClick={(event) => {
+                    event.stopPropagation();
+                    onDelete();
+                }}
+                onMouseDown={(event) => event.stopPropagation()}
+                onPointerDown={(event) => event.stopPropagation()}
                 aria-label={t("common.delete")}
                 title={t("common.delete")}
             >
@@ -847,14 +1004,24 @@ function ImageSlotStatus({ image }: { image?: CanvasNodeImage }) {
 }
 
 function ImageInfoBar({ node }: { node: CanvasNodeData }) {
-    const width = Math.round(node.metadata?.naturalWidth || node.width);
-    const height = Math.round(node.metadata?.naturalHeight || node.height);
-    const size = formatBytes(node.metadata?.bytes || 0);
+    const images = node.metadata?.images || [];
+    const primaryImageId = node.metadata?.primaryImageId || images[0]?.id;
+    const primaryImage = images.find((image) => image.id === primaryImageId);
+
+    const width = Math.round(primaryImage?.naturalWidth || node.metadata?.naturalWidth || node.width);
+    const height = Math.round(primaryImage?.naturalHeight || node.metadata?.naturalHeight || node.height);
+    const bytes = primaryImage?.bytes || node.metadata?.bytes || 0;
+    const size = formatBytes(bytes);
     return (
-        <div className="pointer-events-none absolute bottom-3 right-3 z-40 max-w-[calc(100%-24px)]">
-            <span className="max-w-full truncate rounded-md bg-black/55 px-2 py-1 text-[11px] font-medium leading-none text-white backdrop-blur-sm">
-                {width} x {height}
-                {size ? ` · ${size}` : ""}
+        <div className="pointer-events-none absolute bottom-2.5 right-2.5 z-40 max-w-[calc(100%-20px)] animate-in fade-in-0 duration-150">
+            <span className="inline-flex max-w-full items-center gap-1.5 truncate rounded-none bg-black/65 px-2 py-1 font-mono text-[10px] font-medium leading-none text-white/90 shadow-sm backdrop-blur-md">
+                <span>{width} × {height}</span>
+                {size ? (
+                    <>
+                        <span className="opacity-40">·</span>
+                        <span className="opacity-80">{size}</span>
+                    </>
+                ) : null}
             </span>
         </div>
     );
@@ -870,7 +1037,7 @@ function BatchFrame({ batchCount, batchExpanded, children }: { batchCount: numbe
                     {Array.from({ length: Math.min(batchCount - 1, 3) }).map((_, index) => (
                         <div
                             key={index}
-                            className="absolute rounded-[inherit] border shadow-[0_10px_24px_rgba(68,64,60,.12)] transition-all duration-300 group-hover/batch:translate-x-1"
+                            className="absolute rounded-none border shadow-[0_10px_24px_rgba(68,64,60,.12)] transition-all duration-300 group-hover/batch:translate-x-1"
                             style={{
                                 inset: 0,
                                 background: `linear-gradient(135deg, ${theme.node.panel}, ${theme.node.fill})`,
@@ -908,7 +1075,7 @@ function ConnectionHandleDot({ side, visible, onMouseDown }: { side: "left" | "r
             } ${visible ? "pointer-events-auto opacity-100" : "pointer-events-none opacity-0"}`}
             onMouseDown={onMouseDown}
         >
-            <div className="size-3 rounded-full border-2 transition-all hover:scale-125" style={{ background: theme.node.panel, borderColor: theme.node.muted }} />
+            <div className="size-3 rounded-none border-2 transition-all hover:scale-125" style={{ background: theme.node.panel, borderColor: theme.node.muted }} />
         </div>
     );
 }

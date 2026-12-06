@@ -2,6 +2,7 @@ import { defaultConfig, resolveModelForCapability, type AiConfig } from "@/store
 import i18n from "@/i18n";
 import { resolveImageUrl, uploadImage } from "@/services/image-storage";
 import { resolveMediaUrl } from "@/services/file-storage";
+import { isBlobStorageKey } from "@/storage/blob-store";
 import { imageMetadata, referenceUrl } from "@/lib/canvas/canvas-node-factory";
 import type { NodeGenerationInput } from "@/components/canvas/canvas-node-generation";
 import type { CanvasNodeGenerationMode } from "@/components/canvas/canvas-node-prompt-panel";
@@ -35,7 +36,7 @@ export async function resolveMetadataReferences(metadata: CanvasNodeMetadata) {
     if (!metadata.references?.length) return null;
     const references = await Promise.all(
         metadata.references.map(async (url, index) => {
-            const dataUrl = url.startsWith("image:") ? await resolveImageUrl(url, "") : url;
+            const dataUrl = isBlobStorageKey(url) ? await resolveImageUrl(url, "") : url;
             return dataUrl ? { id: `${index}`, name: `reference-${index}.png`, type: "image/png", dataUrl, storageKey: url.startsWith("image:") ? url : undefined } : null;
         }),
     );
@@ -45,13 +46,19 @@ export async function resolveMetadataReferences(metadata: CanvasNodeMetadata) {
 export async function hydrateCanvasImages(nodes: CanvasNodeData[]) {
     return Promise.all(
         nodes.map(async (node) => {
-            const content = node.metadata?.content;
-            if ((node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio) && node.metadata?.storageKey) return { ...node, metadata: { ...node.metadata, content: await resolveMediaUrl(node.metadata.storageKey, content) } };
-            if (node.type !== CanvasNodeType.Image || !content) return node;
-            const images = await Promise.all((node.metadata?.images || []).map(async (image) => (image.content ? { ...image, content: await resolveImageUrl(image.storageKey, image.content) } : image)));
-            if (node.metadata?.storageKey) return { ...node, metadata: { ...node.metadata, content: await resolveImageUrl(node.metadata.storageKey, content), images } };
-            if (!content.startsWith("data:image/")) return node;
-            return { ...node, metadata: { ...node.metadata, ...imageMetadata(await uploadImage(content)) } };
+            const metadata = node.metadata;
+            if (!metadata) return node;
+            if ((node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio) && metadata.storageKey) {
+                return { ...node, metadata: { ...metadata, content: await resolveMediaUrl(metadata.storageKey, metadata.content || "") } };
+            }
+            if (node.type !== CanvasNodeType.Image) return node;
+            // Stored documents only keep the blob key, so resolve both the primary image and every
+            // batch image from their keys instead of relying on a pre-existing content URL.
+            const images = await Promise.all((metadata.images || []).map(async (image) => (image.storageKey ? { ...image, content: await resolveImageUrl(image.storageKey, image.content || "") } : image)));
+            if (metadata.storageKey) return { ...node, metadata: { ...metadata, content: await resolveImageUrl(metadata.storageKey, metadata.content || ""), images } };
+            const content = metadata.content;
+            if (!content || !content.startsWith("data:image/")) return { ...node, metadata: { ...metadata, images } };
+            return { ...node, metadata: { ...metadata, ...imageMetadata(await uploadImage(content)), images } };
         }),
     );
 }
@@ -146,7 +153,7 @@ export function findRetrySourceNode(nodeId: string, nodes: CanvasNodeData[], con
 }
 
 export function sourceNodeReferenceImages(node: CanvasNodeData | null) {
-    if (!node || node.type !== CanvasNodeType.Image || !node.metadata?.content) return [];
+    if (!node || (node.type !== CanvasNodeType.Image && node.type !== CanvasNodeType.Board) || !node.metadata?.content) return [];
     return [
         {
             id: node.id,

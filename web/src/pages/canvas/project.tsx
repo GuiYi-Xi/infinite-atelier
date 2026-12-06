@@ -4,13 +4,14 @@ import { useNavigate, useParams } from "react-router-dom";
 import { Group, Video } from "lucide-react";
 import { saveAs } from "file-saver";
 import { useTranslation } from "react-i18next";
+import { AnimatePresence } from "motion/react";
 
 import { requestEdit, requestGeneration, requestImageQuestion } from "@/services/api/image";
 import { requestAudioGeneration, storeGeneratedAudio } from "@/services/api/audio";
 import { requestVideoGeneration, storeGeneratedVideo } from "@/services/api/video";
 import { defaultConfig, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
-import { uploadImage } from "@/services/image-storage";
-import { uploadMediaFile } from "@/services/file-storage";
+import { resolveImageUrl, uploadImage } from "@/services/image-storage";
+import { resolveMediaUrl, uploadMediaFile } from "@/services/file-storage";
 import { nanoid } from "nanoid";
 import { getDataUrlByteSize, readImageMeta } from "@/lib/image-utils";
 import { canvasThemes, type CanvasBackgroundMode } from "@/lib/canvas-theme";
@@ -68,7 +69,8 @@ import { getNodeDefinition, isBuiltinNodeType as isBuiltinType } from "@/lib/can
 import { registerBuiltinNodes } from "@/components/canvas/nodes/builtin-nodes";
 import { CanvasRefreshShell } from "@/components/canvas/canvas-refresh-shell";
 import { CanvasTopBar } from "@/components/canvas/canvas-top-bar";
-import { ConnectionCreateMenu, NodeCreateMenu, type PendingConnectionCreate } from "@/components/canvas/canvas-create-menus";
+import { ConnectionCreateMenu, type PendingConnectionCreate } from "@/components/canvas/canvas-create-menus";
+import { CanvasLeftDock, CanvasPlacementIndicator } from "@/components/canvas/canvas-left-dock";
 import {
     CanvasNodeType,
     type CanvasAssistantImage,
@@ -203,7 +205,7 @@ function AtelierCanvasPage() {
     const [runningNodeId, setRunningNodeId] = useState<string | null>(null);
     const [isMiniMapOpen, setIsMiniMapOpen] = useState(false);
     const [backgroundMode, setBackgroundMode] = useState<CanvasBackgroundMode>("lines");
-    const [showImageInfo, setShowImageInfo] = useState(false);
+    const [showImageInfo, setShowImageInfo] = useState(true);
     const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
     const [assetPickerOpen, setAssetPickerOpen] = useState(false);
     const [projectLoaded, setProjectLoaded] = useState(false);
@@ -319,13 +321,15 @@ function AtelierCanvasPage() {
     useEffect(() => {
         if (!hydrated) return;
         setProjectLoaded(false);
-        const project = openProject(projectId);
-        if (!project) {
-            navigate("/canvas", { replace: true });
-            return;
-        }
+        let cancelled = false;
 
         const restore = async () => {
+            const project = await openProject(projectId);
+            if (cancelled) return;
+            if (!project) {
+                navigate("/canvas", { replace: true });
+                return;
+            }
             const restoredNodes = await hydrateCanvasImages(resetInterruptedGeneration(project.nodes));
             const restoredSessions = await hydrateAssistantImages(project.chatSessions || []);
             setNodes(restoredNodes);
@@ -333,7 +337,7 @@ function AtelierCanvasPage() {
             setChatSessions(restoredSessions);
             setActiveChatId(project.activeChatId || null);
             setBackgroundMode(project.backgroundMode);
-            setShowImageInfo(project.showImageInfo || false);
+            setShowImageInfo(project.showImageInfo ?? true);
             setViewport(project.viewport);
             historyRef.current = { past: [], future: [] };
             if (historyCommitTimerRef.current) {
@@ -346,13 +350,24 @@ function AtelierCanvasPage() {
                 chatSessions: restoredSessions,
                 activeChatId: project.activeChatId || null,
                 backgroundMode: project.backgroundMode,
-                showImageInfo: project.showImageInfo || false,
+                showImageInfo: project.showImageInfo ?? true,
             };
             setHistoryState({ canUndo: false, canRedo: false });
             setProjectLoaded(true);
         };
         void restore();
+        return () => {
+            cancelled = true;
+        };
     }, [hydrated, navigate, openProject, projectId]);
+
+    // Persist any debounced edit when leaving the canvas instead of waiting for the idle timer.
+    useEffect(
+        () => () => {
+            void useCanvasStore.getState().flush(projectId);
+        },
+        [projectId],
+    );
 
     useEffect(() => {
         if (!projectLoaded || applyingHistoryRef.current || historyPausedRef.current) return;
@@ -498,7 +513,7 @@ function AtelierCanvasPage() {
     );
 
     const createConnectedNode = useCallback(
-        (type: CanvasNodeType.Image | CanvasNodeType.Text | CanvasNodeType.Config | CanvasNodeType.Video | CanvasNodeType.Audio, pending: PendingConnectionCreate) => {
+        (type: CanvasNodeType, pending: PendingConnectionCreate) => {
             const metadata = type === CanvasNodeType.Config ? { model: effectiveConfig.imageModel || effectiveConfig.model, size: effectiveConfig.size, count: getGenerationCount(effectiveConfig.canvasImageCount || effectiveConfig.count) } : undefined;
             const newNode = createCanvasNode(type, pending.position, metadata);
             const connection = normalizeConnection(pending.connection.nodeId, newNode.id, [...nodesRef.current, newNode], pending.connection.handleType);
@@ -510,7 +525,7 @@ function AtelierCanvasPage() {
             setConnections((prev) => [...prev, { id: nanoid(), ...connection }]);
             setSelectedNodeIds(new Set([newNode.id]));
             setSelectedConnectionId(null);
-            if (type !== CanvasNodeType.Text && type !== CanvasNodeType.Audio) setDialogNodeId(newNode.id);
+            if (type !== CanvasNodeType.Text && type !== CanvasNodeType.Audio && type !== CanvasNodeType.Board) setDialogNodeId(newNode.id);
             setPendingConnectionCreate(null);
             setConnecting(null);
         },
@@ -643,7 +658,7 @@ function AtelierCanvasPage() {
             // Display-only plugin nodes with hidePanel do not open a panel; custom Panels require autoOpenPanel on creation.
             // Plugin nodes declaring useBuiltinPanel open the built-in generation panel on creation, like image nodes.
             // Built-in image, video, and config nodes retain their existing open-on-create behavior.
-            const wantsPanel = definition?.hidePanel ? false : definition?.useBuiltinPanel ? true : isBuiltinType(type) && type !== CanvasNodeType.Text && type !== CanvasNodeType.Audio && type !== CanvasNodeType.Group;
+            const wantsPanel = definition?.hidePanel ? false : definition?.useBuiltinPanel ? true : isBuiltinType(type) && type !== CanvasNodeType.Text && type !== CanvasNodeType.Audio && type !== CanvasNodeType.Group && type !== CanvasNodeType.Board;
             if (wantsPanel) setDialogNodeId(newNode.id);
         },
         [effectiveConfig.canvasImageCount, effectiveConfig.count, effectiveConfig.imageModel, effectiveConfig.model, effectiveConfig.size, getCanvasCenter],
@@ -909,10 +924,13 @@ function AtelierCanvasPage() {
     }, [cleanupAssetImages, deleteProjects, navigate, projectId]);
 
     const exportCurrentProject = useCallback(async () => {
-        const project = useCanvasStore.getState().projects.find((item) => item.id === projectId);
-        if (!project) return message.error(t("canvas.projectPage.notFound"));
+        const entry = useCanvasStore.getState().projects.find((item) => item.id === projectId);
+        if (!entry) return message.error(t("canvas.projectPage.notFound"));
         const hide = message.loading(t("canvas.projectPage.exporting"), 0);
         try {
+            await useCanvasStore.getState().flush(projectId);
+            const project = await useCanvasStore.getState().loadProject(projectId);
+            if (!project) return message.error(t("canvas.projectPage.notFound"));
             await exportCanvasProjects([project], project.title || t("canvas.title"));
             message.success(t("canvas.projectPage.exported"));
         } catch (error) {
@@ -1671,7 +1689,8 @@ function AtelierCanvasPage() {
             try {
                 const image = await requestEdit(generationConfig, prompt, [source], { id: `${node.id}-mask`, name: "mask.png", type: "image/png", dataUrl: payload.maskDataUrl }, { signal: controller.signal }).then((items) => items[0]);
                 const uploaded = await uploadImage(image.dataUrl);
-                const size = fitNodeSize(uploaded.width, uploaded.height, node.width, node.height);
+                const edge = Math.max(node.width, node.height);
+                const size = fitNodeSize(uploaded.width, uploaded.height, edge, edge);
                 setNodes((prev) => prev.map((item) => (item.id === childId ? { ...item, width: size.width, height: size.height, metadata: { ...item.metadata, ...imageMetadata(uploaded), prompt, ...generationMetadata } } : item)));
             } catch (error) {
                 if (isGenerationCanceled(error)) return;
@@ -1753,7 +1772,8 @@ function AtelierCanvasPage() {
                     { signal: controller.signal },
                 ).then((items) => items[0]);
                 const uploaded = await uploadImage(image.dataUrl);
-                const size = fitNodeSize(uploaded.width, uploaded.height, imageConfig.width, imageConfig.height);
+                const edge = Math.max(node.width, node.height, imageConfig.width, imageConfig.height);
+                const size = fitNodeSize(uploaded.width, uploaded.height, edge, edge);
                 setNodes((prev) => prev.map((item) => (item.id === childId ? { ...item, width: size.width, height: size.height, metadata: { ...item.metadata, ...imageMetadata(uploaded), prompt, ...generationMetadata } } : item)));
             } catch (error) {
                 if (isGenerationCanceled(error)) return;
@@ -1901,9 +1921,104 @@ function AtelierCanvasPage() {
         [createAudioFileNode, createImageFileNode, createVideoFileNode, screenToCanvas, size.height, size.width],
     );
 
+    const insertAssistantImage = useCallback(
+        async (image: CanvasAssistantImage, targetPos?: Position) => {
+            // Stored assets only keep their blob key, so resolve a display URL when the payload has none.
+            const dataUrl = image.dataUrl || (image.storageKey ? await resolveImageUrl(image.storageKey, "") : "");
+            const storedImage = image.storageKey ? { url: dataUrl, storageKey: image.storageKey, width: 1, height: 1, bytes: 0, mimeType: "image/png" } : await uploadImage(image.dataUrl);
+            const meta = storedImage.width === 1 && storedImage.height === 1 ? await readImageMeta(storedImage.url) : storedImage;
+            const config = fitNodeSize(meta.width, meta.height);
+            const center = targetPos || screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
+            const id = `image-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+            const node: CanvasNodeData = {
+                id,
+                type: CanvasNodeType.Image,
+                title: image.prompt.slice(0, 32) || "Generated Image",
+                position: { x: center.x - config.width / 2, y: center.y - config.height / 2 },
+                width: config.width,
+                height: config.height,
+                metadata: { ...imageMetadata({ ...storedImage, width: meta.width, height: meta.height }), prompt: image.prompt },
+            };
+
+            setNodes((prev) => [...prev, node]);
+            setSelectedNodeIds(new Set([id]));
+            setSelectedConnectionId(null);
+            setDialogNodeId(id);
+        },
+        [screenToCanvas, size.height, size.width],
+    );
+
+    const insertAssistantText = useCallback(
+        (text: string, title?: string, targetPos?: Position) => {
+            const center = targetPos || screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
+            const node = {
+                ...createCanvasNode(CanvasNodeType.Text, center, { content: text, status: NODE_STATUS_SUCCESS }),
+                title: title || text.slice(0, 32) || "Assistant Text",
+            };
+
+            setNodes((prev) => [...prev, node]);
+            setSelectedNodeIds(new Set([node.id]));
+            setSelectedConnectionId(null);
+        },
+        [screenToCanvas, size.height, size.width],
+    );
+
+    const handleAssetInsert = useCallback(
+        (payload: InsertAssetPayload, targetPos?: Position) => {
+            if (payload.kind === "text") {
+                insertAssistantText(payload.content, payload.title, targetPos);
+            } else if (payload.kind === "video") {
+                void (async () => {
+                    const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Video];
+                    const url = payload.url || (payload.storageKey ? await resolveMediaUrl(payload.storageKey, "") : "");
+                    const center = targetPos || screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
+                    const id = `video-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+                    const nextSize = fitNodeSize(payload.width || spec.width, payload.height || spec.height, VIDEO_NODE_MAX_WIDTH, VIDEO_NODE_MAX_HEIGHT);
+                    setNodes((prev) => [
+                        ...prev,
+                        {
+                            id,
+                            type: CanvasNodeType.Video,
+                            title: payload.title,
+                            position: { x: center.x - nextSize.width / 2, y: center.y - nextSize.height / 2 },
+                            width: nextSize.width,
+                            height: nextSize.height,
+                            metadata: { content: url, storageKey: payload.storageKey, status: NODE_STATUS_SUCCESS, naturalWidth: payload.width, naturalHeight: payload.height },
+                        },
+                    ]);
+                    setSelectedNodeIds(new Set([id]));
+                    setSelectedConnectionId(null);
+                })();
+            } else {
+                void insertAssistantImage({ id: `asset-${Date.now()}`, prompt: payload.title, dataUrl: payload.dataUrl, storageKey: payload.storageKey }, targetPos);
+            }
+            setAssetPickerOpen(false);
+        },
+        [insertAssistantImage, insertAssistantText, screenToCanvas, size.height, size.width],
+    );
+
     const handleDrop = useCallback(
         (event: ReactDragEvent<HTMLDivElement>) => {
             event.preventDefault();
+            const draggedNodeType = event.dataTransfer.getData("application/infinite-canvas-node-type");
+            if (draggedNodeType) {
+                const pos = screenToCanvas(event.clientX, event.clientY);
+                createNode(draggedNodeType, pos);
+                return;
+            }
+
+            const assetData = event.dataTransfer.getData("application/infinite-canvas-asset");
+            if (assetData) {
+                try {
+                    const payload = JSON.parse(assetData) as InsertAssetPayload;
+                    const pos = screenToCanvas(event.clientX, event.clientY);
+                    handleAssetInsert(payload, pos);
+                    return;
+                } catch (e) {
+                    console.error("Failed to parse dropped asset:", e);
+                }
+            }
+
             const files = Array.from(event.dataTransfer.files).filter((item) => item.type.startsWith("image/") || item.type.startsWith("video/") || isAudioFile(item));
             if (!files.length) return;
 
@@ -1921,7 +2036,7 @@ function AtelierCanvasPage() {
                 }
             }
         },
-        [createAudioFileNode, createImageFileNode, createVideoFileNode, screenToCanvas],
+        [createAudioFileNode, createImageFileNode, createNode, createVideoFileNode, handleAssetInsert, screenToCanvas],
     );
 
     const startTitleEditing = useCallback(() => {
@@ -1975,8 +2090,29 @@ function AtelierCanvasPage() {
                         ? await requestEdit({ ...generationConfig, count: "1" }, fullPrompt, refs, undefined, { signal: controller.signal }).then((items) => items[0])
                         : await requestGeneration({ ...generationConfig, count: "1" }, fullPrompt, { signal: controller.signal }).then((items) => items[0]);
                     const uploaded = await uploadImage(image.dataUrl);
+                    const targetNodeBefore = nodesRef.current.find((n) => n.id === nodeId);
+                    const edge = Math.max(targetNodeBefore?.width || 340, targetNodeBefore?.height || 240);
+                    const imageSize = targetNodeBefore?.metadata?.freeResize
+                        ? { width: targetNodeBefore.width, height: targetNodeBefore.height }
+                        : fitNodeSize(uploaded.width, uploaded.height, edge, edge);
                     setNodes((prev) =>
-                        prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, ...imageMetadata(uploaded), prompt: scene, model: generationConfig.model, status: NODE_STATUS_SUCCESS, errorDetails: undefined } } : node)),
+                        prev.map((node) => {
+                            if (node.id !== nodeId) return node;
+                            const center = { x: node.position.x + node.width / 2, y: node.position.y + node.height / 2 };
+                            return {
+                                ...node,
+                                position: { x: center.x - imageSize.width / 2, y: center.y - imageSize.height / 2 },
+                                ...imageSize,
+                                metadata: {
+                                    ...node.metadata,
+                                    ...imageMetadata(uploaded),
+                                    prompt: scene,
+                                    model: generationConfig.model,
+                                    status: NODE_STATUS_SUCCESS,
+                                    errorDetails: undefined,
+                                },
+                            };
+                        }),
                     );
                     setDialogNodeId(null);
                 } catch (error) {
@@ -2019,74 +2155,93 @@ function AtelierCanvasPage() {
                     const count = getGenerationCount(generationConfig.count);
                     const isConfigNode = sourceNode?.type === CanvasNodeType.Config;
                     const isImageNode = sourceNode?.type === CanvasNodeType.Image;
-                    const isEmptyImageNode = isImageNode && !sourceNode?.metadata?.content;
-                    const sourceReference =
-                        isImageNode && sourceNode?.metadata?.content
-                            ? [{ id: sourceNode.id, name: `${sourceNode.title || sourceNode.id}.png`, type: sourceNode.metadata.mimeType || "image/png", dataUrl: sourceNode.metadata.content, storageKey: sourceNode.metadata.storageKey }]
-                            : [];
-                    const referenceImages = sourceReference.length ? sourceReference : generationContext.referenceImages;
+
+                    // Crucial: Filter out the node's own content so regeneration is not polluted by the previous image!
+                    const referenceImages = generationContext.referenceImages.filter(
+                        (ref) => ref.id !== nodeId && ref.storageKey !== sourceNode?.metadata?.storageKey && ref.dataUrl !== sourceNode?.metadata?.content,
+                    );
                     const generationType = referenceImages.length ? ("edit" as const) : ("generation" as const);
                     const generationMetadata = buildImageGenerationMetadata(generationType, generationConfig, count, referenceImages);
                     const parentConfig = NODE_DEFAULT_SIZE[isConfigNode ? CanvasNodeType.Config : isImageNode ? CanvasNodeType.Image : CanvasNodeType.Text];
                     const imageConfig = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
                     const parentPosition = sourceNode?.position || { x: 0, y: 0 };
-                    const rootId = isEmptyImageNode ? nodeId : nanoid();
+                    const rootId = isImageNode ? nodeId : nanoid();
                     const imageIds = Array.from({ length: count }, () => nanoid());
                     pendingChildIds = [rootId];
+
                     const rootNode: CanvasNodeData = {
                         id: rootId,
                         type: CanvasNodeType.Image,
                         title: effectivePrompt.slice(0, 32) || "Generated Image",
                         position: {
-                            x: isEmptyImageNode ? parentPosition.x : parentPosition.x + parentConfig.width + 96,
+                            x: parentPosition.x + parentConfig.width + 96,
                             y: parentPosition.y + parentConfig.height / 2 - imageConfig.height / 2,
                         },
-                        width: isEmptyImageNode ? sourceNode?.width || imageConfig.width : imageConfig.width,
-                        height: isEmptyImageNode ? sourceNode?.height || imageConfig.height : imageConfig.height,
+                        width: imageConfig.width,
+                        height: imageConfig.height,
                         metadata: {
                             prompt: effectivePrompt,
                             status: NODE_STATUS_LOADING,
-                            images: imageIds.map((id) => ({ id, status: NODE_STATUS_LOADING, content: "", storageKey: "", naturalWidth: 0, naturalHeight: 0, bytes: 0, mimeType: "" })),
+                            images: imageIds.map((id) => ({
+                                id,
+                                status: NODE_STATUS_LOADING,
+                                content: "",
+                                storageKey: "",
+                                naturalWidth: 0,
+                                naturalHeight: 0,
+                                bytes: 0,
+                                mimeType: "",
+                            })),
                             ...generationMetadata,
                         },
                     };
 
                     setNodes((prev) => [
-                        ...prev.map((node) =>
-                            node.id === nodeId
-                                ? isConfigNode
-                                    ? {
-                                          ...node,
-                                          metadata: { ...node.metadata, status: NODE_STATUS_LOADING, errorDetails: undefined },
-                                      }
-                                    : isEmptyImageNode
-                                      ? {
-                                            ...node,
-                                            position: rootNode.position,
-                                            width: rootNode.width,
-                                            height: rootNode.height,
-                                            title: rootNode.title,
-                                            metadata: { ...node.metadata, ...rootNode.metadata, errorDetails: undefined },
-                                        }
-                                      : isImageNode
-                                        ? {
-                                              ...node,
-                                              metadata: { ...node.metadata, status: NODE_STATUS_SUCCESS, errorDetails: undefined },
-                                          }
-                                        : {
-                                              ...node,
-                                              type: CanvasNodeType.Text,
-                                              title: prompt.slice(0, 32) || "Prompt",
-                                              width: parentConfig.width,
-                                              height: parentConfig.height,
-                                              metadata: { ...node.metadata, content: prompt, prompt, status: NODE_STATUS_SUCCESS, fontSize: 14, errorDetails: undefined },
-                                          }
-                                : node,
-                        ),
-                        ...(isEmptyImageNode ? [] : [rootNode]),
+                        ...prev.map((node) => {
+                            if (node.id !== nodeId) return node;
+                            if (isConfigNode) {
+                                return { ...node, metadata: { ...node.metadata, status: NODE_STATUS_LOADING, errorDetails: undefined } };
+                            }
+                            if (isImageNode) {
+                                return {
+                                    ...node,
+                                    metadata: {
+                                        ...node.metadata,
+                                        prompt: effectivePrompt,
+                                        status: NODE_STATUS_LOADING,
+                                        errorDetails: undefined,
+                                        images: imageIds.map((id) => ({
+                                            id,
+                                            status: NODE_STATUS_LOADING,
+                                            content: "",
+                                            storageKey: "",
+                                            naturalWidth: 0,
+                                            naturalHeight: 0,
+                                            bytes: 0,
+                                            mimeType: "",
+                                        })),
+                                        primaryImageId: undefined,
+                                        ...generationMetadata,
+                                    },
+                                };
+                            }
+                            return {
+                                ...node,
+                                type: CanvasNodeType.Text,
+                                title: prompt.slice(0, 32) || "Prompt",
+                                width: parentConfig.width,
+                                height: parentConfig.height,
+                                metadata: { ...node.metadata, content: prompt, prompt, status: NODE_STATUS_SUCCESS, fontSize: 14, errorDetails: undefined },
+                            };
+                        }),
+                        ...(isImageNode ? [] : [rootNode]),
                     ]);
-                    if (!isEmptyImageNode) setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: nodeId, toNodeId: rootId }]);
-                    setSelectedNodeIds(new Set([nodeId]));
+
+                    if (!isImageNode) {
+                        setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: nodeId, toNodeId: rootId }]);
+                    }
+
+                    setSelectedNodeIds(new Set([rootId]));
                     setSelectedConnectionId(null);
                     setDialogNodeId(nodeId);
 
@@ -2095,6 +2250,7 @@ function AtelierCanvasPage() {
                     let hasFailure = false;
                     let firstError = "";
                     const succeededImages: GenerationHistoryImage[] = [];
+
                     await Promise.all(
                         imageIds.map(async (imageId) => {
                             try {
@@ -2102,7 +2258,13 @@ function AtelierCanvasPage() {
                                     ? await requestEdit({ ...generationConfig, count: "1" }, effectivePrompt, referenceImages, undefined, { signal: controller.signal }).then((items) => items[0])
                                     : await requestGeneration({ ...generationConfig, count: "1" }, effectivePrompt, { signal: controller.signal }).then((items) => items[0]);
                                 const uploaded = await uploadImage(image.dataUrl);
-                                const imageSize = fitNodeSize(uploaded.width, uploaded.height, imageConfig.width, imageConfig.height);
+                                const targetNodeBefore = nodesRef.current.find((n) => n.id === rootId);
+                                const currentWidth = targetNodeBefore?.width || imageConfig.width;
+                                const currentHeight = targetNodeBefore?.height || imageConfig.height;
+                                const edge = Math.max(currentWidth, currentHeight);
+                                const imageSize = targetNodeBefore?.metadata?.freeResize
+                                    ? { width: currentWidth, height: currentHeight }
+                                    : fitNodeSize(uploaded.width, uploaded.height, edge, edge);
                                 const item: CanvasNodeImage = {
                                     id: imageId,
                                     status: NODE_STATUS_SUCCESS,
@@ -2113,11 +2275,20 @@ function AtelierCanvasPage() {
                                     bytes: uploaded.bytes,
                                     mimeType: uploaded.mimeType,
                                 };
+
                                 setNodes((prev) =>
                                     prev.map((node) => {
                                         if (node.id !== rootId) return node;
-                                        const images = node.metadata?.images?.map((image) => (image.id === imageId ? item : image)) || [];
-                                        if (node.metadata?.primaryImageId) return { ...node, metadata: { ...node.metadata, images } };
+                                        const images = node.metadata?.images?.map((img) => (img.id === imageId ? item : img)) || [];
+                                        if (node.metadata?.primaryImageId && node.metadata?.content) {
+                                            return {
+                                                ...node,
+                                                metadata: {
+                                                    ...node.metadata,
+                                                    images,
+                                                },
+                                            };
+                                        }
                                         const center = { x: node.position.x + node.width / 2, y: node.position.y + node.height / 2 };
                                         return {
                                             ...node,
@@ -2125,21 +2296,22 @@ function AtelierCanvasPage() {
                                             ...imageSize,
                                             metadata: {
                                                 ...node.metadata,
-                                                content: item.content,
-                                                storageKey: item.storageKey,
-                                                naturalWidth: item.naturalWidth,
-                                                naturalHeight: item.naturalHeight,
-                                                bytes: item.bytes,
-                                                mimeType: item.mimeType,
+                                                ...imageMetadata(uploaded),
+                                                prompt: effectivePrompt,
+                                                status: NODE_STATUS_SUCCESS,
+                                                errorDetails: undefined,
                                                 images,
                                                 primaryImageId: imageId,
+                                                ...generationMetadata,
                                             },
                                         };
                                     }),
                                 );
                                 hasSuccess = true;
                                 succeededImages.push({ storageKey: uploaded.storageKey, mimeType: uploaded.mimeType, width: uploaded.width, height: uploaded.height, bytes: uploaded.bytes });
-                                if (isConfigNode) setNodes((prev) => prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_SUCCESS, errorDetails: undefined } } : node)));
+                                if (isConfigNode) {
+                                    setNodes((prev) => prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_SUCCESS, errorDetails: undefined } } : node)));
+                                }
                                 return true;
                             } catch (error) {
                                 if (isGenerationCanceled(error)) return false;
@@ -2148,14 +2320,24 @@ function AtelierCanvasPage() {
                                 hasFailure = true;
                                 setNodes((prev) =>
                                     prev.map((node) =>
-                                        node.id === rootId ? { ...node, metadata: { ...node.metadata, images: node.metadata?.images?.map((image) => (image.id === imageId ? { ...image, status: NODE_STATUS_ERROR, errorDetails } : image)) } } : node,
+                                        node.id === rootId
+                                            ? {
+                                                  ...node,
+                                                  metadata: {
+                                                      ...node.metadata,
+                                                      images: node.metadata?.images?.map((img) => (img.id === imageId ? { ...img, status: NODE_STATUS_ERROR, errorDetails } : img)),
+                                                  },
+                                              }
+                                            : node,
                                     ),
                                 );
+                            } finally {
+                                if (rootId !== nodeId) finishGenerationRequest(rootId, controller);
                             }
                             return false;
                         }),
                     );
-                    if (rootId !== nodeId) finishGenerationRequest(rootId, controller);
+
                     if (succeededImages.length) {
                         useGenerationHistoryStore.getState().addRecord({
                             prompt: effectivePrompt,
@@ -2165,7 +2347,7 @@ function AtelierCanvasPage() {
                             failCount: count - succeededImages.length,
                         });
                     }
-                    if (controller.signal.aborted) {
+                    if (runController.signal.aborted) {
                         setNodes((prev) => prev.map((node) => (node.id === nodeId && isConfigNode && node.metadata?.status === NODE_STATUS_LOADING ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_IDLE, errorDetails: undefined } } : node)));
                         return;
                     }
@@ -2177,7 +2359,7 @@ function AtelierCanvasPage() {
                             node.id === nodeId && isConfigNode
                                 ? { ...node, metadata: { ...node.metadata, status: hasSuccess ? NODE_STATUS_SUCCESS : NODE_STATUS_ERROR, errorDetails: hasSuccess ? undefined : t("canvas.projectPage.generationFailed") } }
                                 : node.id === rootId
-                                  ? { ...node, metadata: { ...node.metadata, status: hasSuccess ? NODE_STATUS_SUCCESS : NODE_STATUS_ERROR, errorDetails: hasSuccess ? undefined : t("canvas.projectPage.allFailed") } }
+                                  ? { ...node, metadata: { ...node.metadata, status: hasSuccess ? NODE_STATUS_SUCCESS : NODE_STATUS_ERROR, errorDetails: hasSuccess ? undefined : (firstError || t("canvas.projectPage.allFailed")) } }
                                   : node,
                         ),
                     );
@@ -2390,29 +2572,21 @@ function AtelierCanvasPage() {
                 return;
             }
             const generationType = savedImageMetadata?.generationType;
-            const useReferenceImages = generationType ? generationType === "edit" : Boolean(context?.referenceImages.length);
-            const retryReferenceImages =
-                hasSavedImageMetadata && savedImageMetadata ? await resolveMetadataReferences(savedImageMetadata) : useReferenceImages ? (context?.referenceImages.length ? context.referenceImages : sourceNodeReferenceImages(sourceNode)) : [];
-            if (useReferenceImages && !retryReferenceImages) {
-                message.error(t("canvas.projectPage.referenceMissing"));
-                setNodes((prev) =>
-                    prev.map((item) =>
-                        item.id === node.id
-                            ? {
-                                  ...item,
-                                  metadata: {
-                                      ...item.metadata,
-                                      status: item.metadata?.content ? NODE_STATUS_SUCCESS : NODE_STATUS_ERROR,
-                                      errorDetails: item.metadata?.content ? undefined : t("canvas.projectPage.referenceMissing"),
-                                      images: item.metadata?.images?.map((image) => (image.id === imageId ? { ...image, status: NODE_STATUS_ERROR, errorDetails: t("canvas.projectPage.referenceMissing") } : image)),
-                                  },
-                              }
-                            : item,
-                    ),
-                );
-                return;
-            }
-            const retryImages = retryReferenceImages || [];
+            const hasExplicitReferences = Boolean(context?.referenceImages?.length);
+            const rawRetryImages =
+                hasSavedImageMetadata && savedImageMetadata
+                    ? await resolveMetadataReferences(savedImageMetadata)
+                    : hasExplicitReferences
+                      ? context?.referenceImages
+                      : sourceNode.id !== node.id
+                        ? sourceNodeReferenceImages(sourceNode)
+                        : [];
+            // Crucial: Filter out the node's own previous content so it never pollutes retry or regeneration!
+            const cleanRetryImages = (rawRetryImages || []).filter(
+                (ref) => ref.id !== node.id && ref.storageKey !== node.metadata?.storageKey && ref.dataUrl !== node.metadata?.content,
+            );
+            const shouldEdit = node.type === CanvasNodeType.Image ? cleanRetryImages.length > 0 : Boolean(generationType ? generationType === "edit" : hasExplicitReferences);
+            const retryImages = cleanRetryImages;
 
             setRunningNodeId(node.id);
             setNodes((prev) =>
@@ -2482,7 +2656,7 @@ function AtelierCanvasPage() {
                     return;
                 }
 
-                const image = useReferenceImages
+                const image = shouldEdit
                     ? await requestEdit(generationConfig, prompt, retryImages, undefined, { signal: controller.signal }).then((items) => items[0])
                     : await requestGeneration(generationConfig, prompt, { signal: controller.signal }).then((items) => items[0]);
                 const uploadedImage = await uploadImage(image.dataUrl);
@@ -2497,41 +2671,31 @@ function AtelierCanvasPage() {
                     bytes: uploadedImage.bytes,
                     mimeType: uploadedImage.mimeType,
                 };
-                const generationMetadata = savedImageMetadata?.generationType
-                    ? {
-                          generationType: savedImageMetadata.generationType,
-                          model: generationConfig.model,
-                          size: generationConfig.size,
-                          quality: generationConfig.quality,
-                          ...(generationConfig.background ? { background: generationConfig.background } : {}),
-                          count: savedImageMetadata.count || 1,
-                          references: savedImageMetadata.references,
-                      }
-                    : buildImageGenerationMetadata(useReferenceImages ? "edit" : "generation", generationConfig, 1, retryImages);
+                const generationMetadata = buildImageGenerationMetadata(shouldEdit ? "edit" : "generation", generationConfig, 1, retryImages);
                 setNodes((prev) =>
                     prev.map((item) => {
                         if (item.id !== node.id) return item;
                         const makePrimary = !imageId || !item.metadata?.content;
-                        const edge = imageId ? Math.max(item.width, item.height) : 0;
+                        const edge = Math.max(item.width, item.height, imageConfig.width, imageConfig.height);
                         const imageSize =
-                            imageId && item.metadata?.freeResize
+                            item.metadata?.freeResize
                                 ? { width: item.width, height: item.height }
-                                : imageId
-                                  ? fitNodeSize(uploadedImage.width, uploadedImage.height, edge, edge)
-                                  : fitNodeSize(uploadedImage.width, uploadedImage.height, imageConfig.width, imageConfig.height);
+                                : fitNodeSize(uploadedImage.width, uploadedImage.height, edge, edge);
                         return {
                             ...item,
                             type: CanvasNodeType.Image,
                             ...(makePrimary
-                                ? { width: imageSize.width, height: imageSize.height, ...(imageId ? { position: { x: item.position.x + item.width / 2 - imageSize.width / 2, y: item.position.y + item.height / 2 - imageSize.height / 2 } } : {}) }
+                                ? { width: imageSize.width, height: imageSize.height, position: { x: item.position.x + item.width / 2 - imageSize.width / 2, y: item.position.y + item.height / 2 - imageSize.height / 2 } }
                                 : {}),
                             metadata: {
                                 ...item.metadata,
                                 ...(makePrimary ? imageMetadata(uploadedImage) : { status: NODE_STATUS_SUCCESS }),
-                                images: item.metadata?.images?.map((current) => (current.id === retryImage.id ? retryImage : current)),
+                                images: item.metadata?.images?.length ? item.metadata.images.map((current) => (current.id === retryImage.id ? retryImage : current)) : [retryImage],
                                 primaryImageId: makePrimary ? retryImage.id : item.metadata?.primaryImageId,
                                 prompt,
                                 ...generationMetadata,
+                                status: NODE_STATUS_SUCCESS,
+                                errorDetails: undefined,
                             },
                         };
                     }),
@@ -2577,6 +2741,75 @@ function AtelierCanvasPage() {
 
     const retryBatchImage = useCallback((node: CanvasNodeData, imageId: string) => void handleRetryNode(node, imageId), [handleRetryNode]);
 
+    const unpackBatchNode = useCallback((node: CanvasNodeData) => {
+        const images = node.metadata?.images || [];
+        if (images.length <= 1) return;
+
+        const primaryImageId = node.metadata?.primaryImageId || images[0]?.id;
+        const primaryImage = images.find((item) => item.id === primaryImageId) || images[0];
+        const otherImages = images.filter((item) => item.id !== primaryImage.id);
+        if (!otherImages.length) return;
+
+        const gap = 32;
+        const newNodes: CanvasNodeData[] = otherImages.map((image, index) => {
+            const id = nanoid();
+            const edge = Math.max(node.width, node.height);
+            const size = fitNodeSize(image.naturalWidth || node.width, image.naturalHeight || node.height, edge, edge);
+            return {
+                id,
+                type: CanvasNodeType.Image,
+                title: node.title ? `${node.title} (${index + 2})` : "Generated Image",
+                position: {
+                    x: node.position.x + (index + 1) * (node.width + gap),
+                    y: node.position.y,
+                },
+                ...size,
+                metadata: {
+                    ...node.metadata,
+                    content: image.content,
+                    storageKey: image.storageKey,
+                    naturalWidth: image.naturalWidth,
+                    naturalHeight: image.naturalHeight,
+                    bytes: image.bytes,
+                    mimeType: image.mimeType,
+                    images: [image],
+                    primaryImageId: image.id,
+                    status: image.status === "error" ? NODE_STATUS_ERROR : NODE_STATUS_SUCCESS,
+                    count: 1,
+                },
+            };
+        });
+
+        const upstreamConnections = connectionsRef.current.filter((conn) => conn.toNodeId === node.id);
+        const newConnections: CanvasConnection[] = newNodes.flatMap((newNode) =>
+            upstreamConnections.map((conn) => ({ id: nanoid(), fromNodeId: conn.fromNodeId, toNodeId: newNode.id })),
+        );
+
+        setNodes((prev) => [
+            ...prev.map((item) => {
+                if (item.id !== node.id) return item;
+                return {
+                    ...item,
+                    metadata: {
+                        ...item.metadata,
+                        images: [primaryImage],
+                        primaryImageId: primaryImage.id,
+                        count: 1,
+                    },
+                };
+            }),
+            ...newNodes,
+        ]);
+
+        if (newConnections.length) {
+            setConnections((prev) => [...prev, ...newConnections]);
+        }
+
+        setExpandedImageNodeIds((current) => new Set([...current].filter((id) => id !== node.id)));
+        setSelectedNodeIds(new Set([node.id, ...newNodes.map((n) => n.id)]));
+        setSelectedConnectionId(null);
+    }, []);
+
     const generateImageFromTextNode = useCallback(
         (node: CanvasNodeData) => {
             const prompt = (node.metadata?.content || node.metadata?.prompt || "").trim();
@@ -2612,76 +2845,6 @@ function AtelierCanvasPage() {
             setDialogNodeId(configNode.id);
         },
         [effectiveConfig.canvasImageCount, effectiveConfig.count, effectiveConfig.imageModel, effectiveConfig.model, effectiveConfig.size, message, t],
-    );
-
-    const insertAssistantImage = useCallback(
-        async (image: CanvasAssistantImage) => {
-            const storedImage = image.storageKey ? { url: image.dataUrl, storageKey: image.storageKey, width: 1, height: 1, bytes: 0, mimeType: "image/png" } : await uploadImage(image.dataUrl);
-            const meta = storedImage.width === 1 && storedImage.height === 1 ? await readImageMeta(storedImage.url) : storedImage;
-            const config = fitNodeSize(meta.width, meta.height);
-            const center = screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
-            const id = `image-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-            const node: CanvasNodeData = {
-                id,
-                type: CanvasNodeType.Image,
-                title: image.prompt.slice(0, 32) || "Generated Image",
-                position: { x: center.x - config.width / 2, y: center.y - config.height / 2 },
-                width: config.width,
-                height: config.height,
-                metadata: { ...imageMetadata({ ...storedImage, width: meta.width, height: meta.height }), prompt: image.prompt },
-            };
-
-            setNodes((prev) => [...prev, node]);
-            setSelectedNodeIds(new Set([id]));
-            setSelectedConnectionId(null);
-            setDialogNodeId(id);
-        },
-        [screenToCanvas, size.height, size.width],
-    );
-
-    const insertAssistantText = useCallback(
-        (text: string, title?: string) => {
-            const center = screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
-            const node = {
-                ...createCanvasNode(CanvasNodeType.Text, center, { content: text, status: NODE_STATUS_SUCCESS }),
-                title: title || text.slice(0, 32) || "Assistant Text",
-            };
-
-            setNodes((prev) => [...prev, node]);
-            setSelectedNodeIds(new Set([node.id]));
-            setSelectedConnectionId(null);
-        },
-        [screenToCanvas, size.height, size.width],
-    );
-
-    const handleAssetInsert = useCallback(
-        (payload: InsertAssetPayload) => {
-            if (payload.kind === "text") {
-                insertAssistantText(payload.content, payload.title);
-            } else if (payload.kind === "video") {
-                const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Video];
-                const center = screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
-                const id = `video-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-                const nextSize = fitNodeSize(payload.width || spec.width, payload.height || spec.height, VIDEO_NODE_MAX_WIDTH, VIDEO_NODE_MAX_HEIGHT);
-                setNodes((prev) => [
-                    ...prev,
-                    {
-                        id,
-                        type: CanvasNodeType.Video,
-                        title: payload.title,
-                        position: { x: center.x - nextSize.width / 2, y: center.y - nextSize.height / 2 },
-                        width: nextSize.width,
-                        height: nextSize.height,
-                        metadata: { content: payload.url, storageKey: payload.storageKey, status: NODE_STATUS_SUCCESS, naturalWidth: payload.width, naturalHeight: payload.height },
-                    },
-                ]);
-                setSelectedNodeIds(new Set([id]));
-            } else {
-                insertAssistantImage({ id: `asset-${Date.now()}`, prompt: payload.title, dataUrl: payload.dataUrl, storageKey: payload.storageKey });
-            }
-            setAssetPickerOpen(false);
-        },
-        [insertAssistantImage, insertAssistantText, screenToCanvas, size.height, size.width],
     );
 
     // Memoize every callback and render function passed to CanvasNode.
@@ -2857,7 +3020,7 @@ function AtelierCanvasPage() {
                             data={node}
                             scale={viewport.k}
                             isSelected={selectedNodeIds.has(node.id)}
-                            isRelated={relatedHighlight.nodeIds.has(node.id)}
+                            isRelated={activeNodeId !== node.id && !selectedNodeIds.has(node.id) && relatedHighlight.nodeIds.has(node.id)}
                             isFocusRelated={activeNodeId === node.id}
                             isConnectionTarget={connectionTargetNodeId === node.id}
                             isConnecting={Boolean(connectingParams)}
@@ -2884,6 +3047,7 @@ function AtelierCanvasPage() {
                             onDuplicateBatchImage={duplicateBatchImage}
                             onRetryBatchImage={retryBatchImage}
                             onDeleteBatchImage={deleteBatchImage}
+                            onUnpackBatch={unpackBatchNode}
                             onRetry={handleNodeRetry}
                             onGenerateImage={generateImageFromTextNode}
                             onViewImage={handleNodeViewImage}
@@ -2906,16 +3070,20 @@ function AtelierCanvasPage() {
                     ) : null}
                     {pendingConnectionCreate ? <ConnectionCreateMenu pending={pendingConnectionCreate} onCreate={(type) => createConnectedNode(type, pendingConnectionCreate)} onClose={cancelPendingConnectionCreate} /> : null}
                     {nodeCreatePosition ? (
-                        <NodeCreateMenu
+                        <CanvasPlacementIndicator
                             position={nodeCreatePosition}
-                            onCreate={(type) => {
-                                createNode(type, nodeCreatePosition);
-                                setNodeCreatePosition(null);
-                            }}
-                            onClose={() => setNodeCreatePosition(null)}
+                            onCancel={() => setNodeCreatePosition(null)}
                         />
                     ) : null}
                 </AtelierCanvas>
+
+                <CanvasLeftDock
+                    targetPosition={nodeCreatePosition}
+                    onCreate={(type) => {
+                        createNode(type, nodeCreatePosition || undefined);
+                        if (nodeCreatePosition) setNodeCreatePosition(null);
+                    }}
+                />
 
                 {directorPanelNode ? <DirectorPanel nodeId={directorPanelNode.id} open onClose={() => setDialogNodeId(null)} onExport={handleDirectorExport(directorPanelNode.id)} /> : null}
 
@@ -2953,6 +3121,7 @@ function AtelierCanvasPage() {
                     backgroundMode={backgroundMode}
                     showImageInfo={showImageInfo}
                     onAddImage={() => createNode(CanvasNodeType.Image)}
+                    onAddBoard={() => createNode(CanvasNodeType.Board)}
                     onAddVideo={() => createNode(CanvasNodeType.Video)}
                     onAddAudio={() => createNode(CanvasNodeType.Audio)}
                     onAddText={() => createNode(CanvasNodeType.Text)}

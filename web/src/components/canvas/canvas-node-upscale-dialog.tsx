@@ -54,9 +54,9 @@ export function CanvasNodeUpscaleDialog({ dataUrl, open, onClose, onConfirm }: {
                     <h2 className="text-xl font-semibold">{t("canvas.editors.upscaleTitle")}</h2>
                 </div>
                 <div className="grid gap-6 md:grid-cols-[minmax(260px,1fr)_360px]">
-                    <div className="rounded-xl border p-4">
-                        <div className="grid min-h-[280px] place-items-center rounded-lg bg-black/5">
-                            <img src={dataUrl} alt="" className="max-h-[320px] max-w-full rounded-lg object-contain shadow-xl" draggable={false} />
+                    <div className="rounded-none border p-4">
+                        <div className="grid min-h-[280px] place-items-center rounded-none bg-black/5">
+                            <img src={dataUrl} alt="" className="max-h-[320px] max-w-full rounded-none object-contain shadow-xl" draggable={false} />
                         </div>
                         <div className="mt-3 flex items-center justify-between text-sm">
                             <span className="opacity-60">{t("canvas.editors.source")}</span>
@@ -91,7 +91,7 @@ export function CanvasNodeUpscaleDialog({ dataUrl, open, onClose, onConfirm }: {
                                 onChange={(value) => setParams((current) => ({ ...current, algorithm: value as ImageUpscaleAlgorithm }))}
                             />
                         </div>
-                        <div className="rounded-xl border px-4 py-3 text-sm">
+                        <div className="rounded-none border px-4 py-3 text-sm">
                             <div className="flex items-center justify-between">
                                 <span className="opacity-60">{t("canvas.editors.outputSize")}</span>
                                 <span className="font-semibold">{outputSize ? `${outputSize.width} x ${outputSize.height} px` : t("canvas.editors.unknown")}</span>
