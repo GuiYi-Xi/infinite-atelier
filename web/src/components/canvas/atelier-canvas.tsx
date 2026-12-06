@@ -216,7 +216,10 @@ export function AtelierCanvas({ containerRef, viewport, tool, backgroundMode = "
             onDoubleClick={handleDoubleClick}
             onWheel={handleWheel}
             onContextMenu={onContextMenu}
-            onDragOver={(event) => event.preventDefault()}
+            onDragOver={(event) => {
+                event.preventDefault();
+                event.dataTransfer.dropEffect = "copy";
+            }}
             onDrop={onDrop}
         >
             <CanvasGrid viewport={viewport} mode={backgroundMode} />

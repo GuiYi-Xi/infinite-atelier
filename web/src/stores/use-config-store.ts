@@ -96,11 +96,11 @@ export const defaultConfig: AiConfig = {
     systemPrompt: "",
     reasoningEffort: "auto",
     models: ["default::gpt-image-2", "default::grok-imagine-video", "default::gpt-5.5", "default::gpt-4o-mini-tts"],
-    quality: "auto",
-    size: "1:1",
+    quality: "high",
+    size: "2048x1152",
     background: "",
-    count: "1",
-    canvasImageCount: "3",
+    count: "2",
+    canvasImageCount: "2",
 };
 
 type ConfigStore = {
@@ -222,7 +222,10 @@ export const useConfigStore = create<ConfigStore>()(
                         vquality: config.vquality || "720",
                         videoGenerateAudio: config.videoGenerateAudio || "true",
                         videoWatermark: config.videoWatermark || "false",
-                        canvasImageCount: config.canvasImageCount || "3",
+                        quality: persistedConfig.quality && persistedConfig.quality !== "auto" ? persistedConfig.quality : "high",
+                        size: persistedConfig.size && persistedConfig.size !== "1:1" && persistedConfig.size !== "auto" ? persistedConfig.size : "2048x1152",
+                        count: persistedConfig.count && persistedConfig.count !== "1" ? persistedConfig.count : "2",
+                        canvasImageCount: persistedConfig.canvasImageCount && persistedConfig.canvasImageCount !== "3" && persistedConfig.canvasImageCount !== "1" ? persistedConfig.canvasImageCount : "2",
                     },
                 };
             },

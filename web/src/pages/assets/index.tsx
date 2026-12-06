@@ -4,10 +4,13 @@ import { App, Button, Card, Drawer, Empty, Form, Image, Input, Modal, Pagination
 import { saveAs } from "file-saver";
 import { useTranslation } from "react-i18next";
 
+import { useAssetPreview } from "@/hooks/use-blob-preview";
 import { useCopyText } from "@/hooks/use-copy-text";
 import { formatBytes, readFileAsDataUrl } from "@/lib/image-utils";
-import { uploadImage } from "@/services/image-storage";
+import { resolveMediaUrl } from "@/services/file-storage";
+import { resolveImageUrl, uploadImage } from "@/services/image-storage";
 import { cn } from "@/lib/utils";
+import { THUMB_SIZE } from "@/storage/thumbs";
 import { useAssetStore, type Asset, type AssetKind, type ImageAsset } from "@/stores/use-asset-store";
 import { exportAssets, readAssetPackage } from "./asset-transfer";
 
@@ -22,6 +25,9 @@ type AssetFormValues = {
 };
 
 type ImageDraft = ImageAsset["data"] | null;
+
+// Placeholder used so the preview hook can be called unconditionally in the drawer.
+const EMPTY_ASSET = { id: "", kind: "text", title: "", coverUrl: "", tags: [], createdAt: "", updatedAt: "", data: { content: "" } } as Asset;
 
 const kindOptions = ["all", "text", "image", "video"] as const;
 
@@ -143,9 +149,13 @@ export default function AssetsPage() {
         copyText(asset.data.content, t("assets.textCopied"));
     };
 
-    const downloadImage = (asset: Asset) => {
+    const downloadImage = async (asset: Asset) => {
         if (asset.kind !== "image" && asset.kind !== "video") return;
-        saveAs(asset.kind === "video" ? asset.data.url : asset.data.dataUrl, `${asset.title || "asset"}.${asset.data.mimeType.split("/")[1] || "png"}`);
+        // Stored assets only keep a blob key, so resolve a downloadable URL first.
+        const key = asset.data.storageKey;
+        const url = key ? await (asset.kind === "video" ? resolveMediaUrl(key) : resolveImageUrl(key)) : asset.kind === "video" ? asset.data.url : asset.data.dataUrl;
+        if (!url) return;
+        saveAs(url, `${asset.title || "asset"}.${asset.data.mimeType.split("/")[1] || "png"}`);
     };
 
     const exportAllAssets = async () => {
@@ -401,7 +411,7 @@ export default function AssetsPage() {
 
 function AssetCard({ asset, onOpen, onEdit, onCopy, onDownload, onDelete }: { asset: Asset; onOpen: () => void; onEdit: () => void; onCopy: (asset: Asset) => void; onDownload: (asset: Asset) => void; onDelete: () => void }) {
     const { t } = useTranslation();
-    const cover = asset.coverUrl || (asset.kind === "image" ? asset.data.dataUrl : "");
+    const cover = useAssetPreview(asset, THUMB_SIZE.grid);
     const summary = assetSummary(asset);
     return (
         <Card
@@ -471,7 +481,7 @@ function AssetCard({ asset, onOpen, onEdit, onCopy, onDownload, onDelete }: { as
 
 function AssetDrawer({ asset, onClose, onCopy, onDownload }: { asset: Asset | null; onClose: () => void; onCopy: (asset: Asset) => void; onDownload: (asset: Asset) => void }) {
     const { t } = useTranslation();
-    const cover = asset ? asset.coverUrl || (asset.kind === "image" ? asset.data.dataUrl : "") : "";
+    const cover = useAssetPreview(asset ?? EMPTY_ASSET, THUMB_SIZE.grid);
     return (
         <Drawer title={t("assets.details")} open={Boolean(asset)} size="large" onClose={onClose}>
             {asset ? (

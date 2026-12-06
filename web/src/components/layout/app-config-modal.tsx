@@ -1,12 +1,14 @@
 import { App, Button, Form, Input, Modal, Select, Tabs } from "antd";
 import { Download, FileUp, Pencil, Plus, Trash2, Upload } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ModelPicker } from "@/components/model-picker";
 import { ChannelEditorDrawer } from "@/components/layout/channel-editor-drawer";
+import { formatBytes } from "@/lib/image-utils";
 import { exportAppConfig, importAppConfig } from "@/services/config-file";
 import { exportAppBackup, importAppBackup } from "@/services/backup-restore";
+import { readStorageUsage, requestPersistentStorage, type StorageUsageReport } from "@/storage/usage";
 import { audioFormatOptions, audioVoiceOptions, normalizeAudioSpeedValue } from "@/lib/audio-generation";
 import {
     createModelChannel,
@@ -307,18 +309,88 @@ function ConfigBackupTab() {
     };
 
     return (
-        <section className="rounded-lg border border-stone-200 p-3 dark:border-stone-800">
-            <div className="mb-1 text-sm font-semibold">{t("config.backup.title")}</div>
-            <div className="mb-3 text-xs text-stone-500">{t("config.backup.description")}</div>
-            <div className="flex flex-wrap items-center gap-2">
-                <Button icon={<Download className="size-4" />} onClick={() => void handleBackup()}>
-                    {t("config.backup.export")}
+        <>
+            <section className="rounded-lg border border-stone-200 p-3 dark:border-stone-800">
+                <div className="mb-1 text-sm font-semibold">{t("config.backup.title")}</div>
+                <div className="mb-3 text-xs text-stone-500">{t("config.backup.description")}</div>
+                <div className="flex flex-wrap items-center gap-2">
+                    <Button icon={<Download className="size-4" />} onClick={() => void handleBackup()}>
+                        {t("config.backup.export")}
+                    </Button>
+                    <Button icon={<FileUp className="size-4" />} onClick={() => inputRef.current?.click()}>
+                        {t("config.backup.import")}
+                    </Button>
+                </div>
+                <input ref={inputRef} type="file" accept="application/zip,.zip" className="hidden" onChange={(event) => void handleImport(event.target.files?.[0])} />
+            </section>
+            <StorageUsagePanel />
+        </>
+    );
+}
+
+// Shows the real quota, per-store breakdown, and lets the user upgrade the origin to
+// persistent storage so the browser stops treating the library as evictable cache.
+function StorageUsagePanel() {
+    const { message } = App.useApp();
+    const { t } = useTranslation();
+    const [usage, setUsage] = useState<StorageUsageReport | null>(null);
+    const [requesting, setRequesting] = useState(false);
+
+    const refresh = useCallback(async () => {
+        try {
+            setUsage(await readStorageUsage());
+        } catch {
+            setUsage(null);
+        }
+    }, []);
+
+    useEffect(() => {
+        void refresh();
+    }, [refresh]);
+
+    const requestPersist = async () => {
+        setRequesting(true);
+        const granted = await requestPersistentStorage();
+        await refresh();
+        setRequesting(false);
+        message.success(granted ? t("config.storage.persistedOn") : t("config.storage.persistedOff"));
+    };
+
+    const percent = usage && usage.quota ? Math.min(100, Math.round((usage.usage / usage.quota) * 100)) : 0;
+
+    return (
+        <section className="mt-3 rounded-lg border border-stone-200 p-3 dark:border-stone-800">
+            <div className="mb-1 text-sm font-semibold">{t("config.storage.title")}</div>
+            <div className="text-xs text-stone-500">{t("config.storage.description")}</div>
+            {usage ? (
+                <div className="mt-3 space-y-2">
+                    <div className="text-xs">{t("config.storage.summary", { used: formatBytes(usage.usage), quota: formatBytes(usage.quota), percent })}</div>
+                    <div className="h-2 w-full overflow-hidden rounded bg-stone-200 dark:bg-stone-800">
+                        <div className="h-full bg-stone-800 transition-all dark:bg-stone-200" style={{ width: percent + "%" }} />
+                    </div>
+                    <div className="space-y-1 text-[11px] text-stone-500">
+                        {usage.stores.map((store) => (
+                            <div key={store.name} className="flex items-center justify-between gap-4">
+                                <span className="truncate">{store.name}</span>
+                                <span className="shrink-0 tabular-nums">
+                                    {store.records} · {formatBytes(store.bytes)}
+                                </span>
+                            </div>
+                        ))}
+                    </div>
+                    <div className="text-[11px] text-stone-500">{usage.persisted ? t("config.storage.persistedYes") : t("config.storage.persistedNo")}</div>
+                </div>
+            ) : (
+                <div className="mt-2 text-xs text-stone-500">{t("config.storage.loading")}</div>
+            )}
+            <div className="mt-3 flex flex-wrap gap-2">
+                <Button size="small" onClick={() => void refresh()}>
+                    {t("config.storage.refresh")}
                 </Button>
-                <Button icon={<FileUp className="size-4" />} onClick={() => inputRef.current?.click()}>
-                    {t("config.backup.import")}
+                <Button size="small" disabled={requesting || Boolean(usage?.persisted)} onClick={() => void requestPersist()}>
+                    {t("config.storage.requestPersist")}
                 </Button>
             </div>
-            <input ref={inputRef} type="file" accept="application/zip,.zip" className="hidden" onChange={(event) => void handleImport(event.target.files?.[0])} />
         </section>
     );
 }

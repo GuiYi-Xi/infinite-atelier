@@ -174,7 +174,7 @@ export default function IndexPage() {
                                             <ArrowUpRight className="size-4 shrink-0 text-stone-300 transition group-hover:text-stone-700 dark:text-stone-700 dark:group-hover:text-stone-200" />
                                         </span>
                                         <span>
-                                            <span className="block text-xs text-stone-500 dark:text-stone-400">{t("canvas.project.stats", { nodes: project.nodes.length, connections: project.connections.length })}</span>
+                                            <span className="block text-xs text-stone-500 dark:text-stone-400">{t("canvas.project.stats", { nodes: project.nodeCount, connections: project.connectionCount })}</span>
                                             <span className="mt-1 block text-xs text-stone-400">
                                                 {t("canvas.project.updated", { date: new Date(project.updatedAt).toLocaleString(i18n.resolvedLanguage, { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) })}
                                             </span>

@@ -1,15 +1,20 @@
 import { create } from "zustand";
-import { persist, type PersistStorage, type StorageValue } from "zustand/middleware";
 
 import { nanoid } from "nanoid";
-import { localForageStorage } from "@/lib/localforage-storage";
-import { cleanupUnusedImages, resolveImageUrl, uploadImage } from "@/services/image-storage";
-import { cleanupUnusedMedia, resolveMediaUrl } from "@/services/file-storage";
+import { clearAssetRecords, deleteAssetRecord, loadAssetRecords, putAssetRecord, putAssetRecords } from "@/storage/asset-repo";
+import { collectStoredBlobKeys } from "@/storage/blob-store";
+import { stripAssetUrls } from "@/storage/normalize";
+import { collectProjectBlobKeys } from "@/storage/project-repo";
+import { collectOrphanStorage, collectThumbnailKeys } from "@/storage/thumbs";
+import type { AssetRecord } from "@/storage/schema";
+import { useGenerationHistoryStore } from "@/stores/canvas/use-generation-history-store";
+import { hydrateCanvasStore } from "@/stores/canvas/use-canvas-store";
 
 export type AssetKind = "text" | "image" | "video";
 export type TextAsset = AssetBase<"text"> & { data: { content: string } };
 export type ImageAsset = AssetBase<"image"> & { data: { dataUrl: string; storageKey?: string; width: number; height: number; bytes: number; mimeType: string } };
 export type VideoAsset = AssetBase<"video"> & { data: { url: string; storageKey?: string; width: number; height: number; bytes: number; mimeType: string } };
+
 export type Asset = TextAsset | ImageAsset | VideoAsset;
 
 type AssetBase<T extends AssetKind> = {
@@ -35,71 +40,114 @@ type AssetStore = {
     cleanupImages: (extra?: unknown) => void;
 };
 
-const ASSET_STORE_KEY = "infinite-canvas:asset_store";
-
-const assetStorage: PersistStorage<AssetStore> = {
-    getItem: async (name) => {
-        const value = await localForageStorage.getItem(name);
-        if (!value) return null;
-        const parsed = JSON.parse(value) as StorageValue<AssetStore>;
-        parsed.state.assets = await Promise.all(
-            parsed.state.assets.map(async (asset) => {
-                if (asset.kind === "video" && asset.data.storageKey) return { ...asset, data: { ...asset.data, url: await resolveMediaUrl(asset.data.storageKey, asset.data.url) } };
-                if (asset.kind !== "image") return asset;
-                if (asset.data.storageKey)
-                    return {
-                        ...asset,
-                        coverUrl: asset.coverUrl.startsWith("blob:") ? await resolveImageUrl(asset.data.storageKey, asset.coverUrl) : asset.coverUrl,
-                        data: { ...asset.data, dataUrl: await resolveImageUrl(asset.data.storageKey, asset.data.dataUrl) },
-                    };
-                if (!asset.data.dataUrl.startsWith("data:image/")) return asset;
-                const image = await uploadImage(asset.data.dataUrl);
-                return { ...asset, coverUrl: asset.coverUrl.startsWith("data:image/") ? image.url : asset.coverUrl, data: { ...asset.data, dataUrl: image.url, storageKey: image.storageKey, bytes: image.bytes, mimeType: image.mimeType } };
-            }),
-        );
-        return parsed;
+export const useAssetStore = create<AssetStore>()((set, get) => ({
+    hydrated: false,
+    assets: [],
+    addAsset: (asset) => {
+        const now = new Date().toISOString();
+        const id = nanoid();
+        const record = stripAssetUrls({ ...asset, id, createdAt: now, updatedAt: now } as Asset);
+        set((state) => ({ assets: [record, ...state.assets] }));
+        void putAssetRecord(toRecord(record));
+        return id;
     },
-    setItem: (name, value) => localForageStorage.setItem(name, JSON.stringify(value)),
-    removeItem: (name) => localForageStorage.removeItem(name),
-};
+    updateAsset: (id, patch) => {
+        let updated: Asset | undefined;
+        set((state) => ({
+            assets: state.assets.map((asset) => {
+                if (asset.id !== id) return asset;
+                updated = stripAssetUrls({ ...asset, ...patch, updatedAt: new Date().toISOString() } as Asset);
+                return updated;
+            }),
+        }));
+        if (updated) void putAssetRecord(toRecord(updated));
+    },
+    removeAsset: (id) => {
+        set((state) => ({ assets: state.assets.filter((asset) => asset.id !== id) }));
+        void deleteAssetRecord(id);
+        get().cleanupImages();
+    },
+    replaceAssets: (assets) => {
+        const records = assets.map((asset) => toRecord(stripAssetUrls(asset)));
+        set({ assets: records.map(toAsset) });
+        void (async () => {
+            // Restoring a backup replaces the library, so stale records must not survive the import.
+            await clearAssetRecords();
+            await putAssetRecords(records);
+        })();
+    },
+    cleanupImages: (extra) => {
+        window.setTimeout(() => {
+            void garbageCollect(get().assets, extra);
+        }, 0);
+    },
+}));
 
-export const useAssetStore = create<AssetStore>()(
-    persist(
-        (set, get) => ({
-            hydrated: false,
-            assets: [],
-            addAsset: (asset) => {
-                const now = new Date().toISOString();
-                const id = nanoid();
-                set((state) => ({ assets: [{ ...asset, id, createdAt: now, updatedAt: now } as Asset, ...state.assets] }));
-                return id;
-            },
-            updateAsset: (id, patch) =>
-                set((state) => ({
-                    assets: state.assets.map((asset) => (asset.id === id ? ({ ...asset, ...patch, updatedAt: new Date().toISOString() } as Asset) : asset)),
-                })),
-            removeAsset: (id) =>
-                set((state) => {
-                    const assets = state.assets.filter((asset) => asset.id !== id);
-                    get().cleanupImages({ assets });
-                    return { assets };
-                }),
-            replaceAssets: (assets) => set({ assets }),
-            cleanupImages: (extra) => {
-                window.setTimeout(async () => {
-                    const { useCanvasStore } = await import("@/stores/canvas/use-canvas-store");
-                    await cleanupUnusedImages({ assets: get().assets, projects: useCanvasStore.getState().projects, extra });
-                    await cleanupUnusedMedia({ assets: get().assets, projects: useCanvasStore.getState().projects, extra });
-                }, 0);
-            },
-        }),
-        {
-            name: ASSET_STORE_KEY,
-            storage: assetStorage,
-            partialize: (state) => ({ assets: state.assets }) as StorageValue<AssetStore>["state"],
-            onRehydrateStorage: () => () => {
-                useAssetStore.setState({ hydrated: true });
-            },
-        },
-    ),
-);
+/**
+ * Deletes blobs and thumbnails that are not referenced by any project document, asset record,
+ * generation history entry, or explicit extra payload. The in-memory asset list is used because
+ * it is already up to date after a removal, while project documents are authoritative on disk.
+ */
+async function garbageCollect(assets: Asset[], extra: unknown) {
+    try {
+        const projectKeys = await collectProjectBlobKeys();
+        const used = new Set<string>(projectKeys);
+        for (const key of collectStorageKeys(assets)) used.add(key);
+        for (const key of collectStorageKeys(extra)) used.add(key);
+        for (const record of useGenerationHistoryStore.getState().records) {
+            for (const image of record.images || []) if (image.storageKey) used.add(image.storageKey);
+        }
+        const [blobKeys, thumbKeys] = await Promise.all([collectStoredBlobKeys(), collectThumbnailKeys()]);
+        await collectOrphanStorage({ blobs: blobKeys, thumbs: thumbKeys }, used);
+    } catch (error) {
+        console.warn("[storage] asset cleanup failed", error);
+    }
+}
+
+function toRecord(asset: Asset): AssetRecord {
+    return {
+        id: asset.id,
+        kind: asset.kind,
+        title: asset.title,
+        coverUrl: asset.coverUrl,
+        tags: asset.tags,
+        source: asset.source,
+        note: asset.note,
+        createdAt: asset.createdAt,
+        updatedAt: asset.updatedAt,
+        metadata: asset.metadata,
+        data: asset.data as unknown as Record<string, unknown>,
+    };
+}
+
+function toAsset(record: AssetRecord): Asset {
+    return { ...record, kind: record.kind as AssetKind } as unknown as Asset;
+}
+
+export function collectStorageKeys(value: unknown, keys = new Set<string>()): Set<string> {
+    if (!value || typeof value !== "object") return keys;
+    if ("storageKey" in value && typeof (value as { storageKey?: unknown }).storageKey === "string") keys.add((value as { storageKey: string }).storageKey);
+    for (const item of Object.values(value)) {
+        if (Array.isArray(item)) item.forEach((child) => collectStorageKeys(child, keys));
+        else collectStorageKeys(item, keys);
+    }
+    return keys;
+}
+
+let hydrationStarted = false;
+
+export async function hydrateAssetStore(): Promise<void> {
+    if (hydrationStarted) return;
+    hydrationStarted = true;
+    try {
+        // The canvas store runs the one-time legacy migration; wait for it before reading assets.
+        await hydrateCanvasStore();
+        const records = await loadAssetRecords();
+        useAssetStore.setState({ assets: records.map(toAsset), hydrated: true });
+    } catch (error) {
+        console.warn("[storage] asset store hydration failed", error);
+        useAssetStore.setState({ hydrated: true });
+    }
+}
+
+void hydrateAssetStore();

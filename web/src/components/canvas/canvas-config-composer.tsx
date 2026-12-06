@@ -7,6 +7,7 @@ import { useTranslation } from "react-i18next";
 import i18n from "@/i18n";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
+import { CanvasPromptOptimizerPopover } from "./canvas-prompt-optimizer-popover";
 import type { NodeGenerationInput } from "./canvas-node-generation";
 
 type CanvasConfigComposerProps = {
@@ -28,12 +29,15 @@ export const CONFIG_REFERENCE_PATTERN = /@\[node:([^\]]+)\]/g;
 
 export function CanvasConfigComposer({ value, inputs, onChange, onClose }: CanvasConfigComposerProps) {
     const { t } = useTranslation();
-    const theme = canvasThemes[useThemeStore((state) => state.theme)];
+    const themeName = useThemeStore((state) => state.theme);
+    const theme = canvasThemes[themeName];
+    const isDark = themeName === "dark";
     const editorRef = useRef<HTMLDivElement>(null);
     const composingRef = useRef(false);
     const [mention, setMention] = useState<MentionState | null>(null);
     const [activeIndex, setActiveIndex] = useState(0);
     const [imagePreview, setImagePreview] = useState<string | null>(null);
+    const [previousValue, setPreviousValue] = useState<string | null>(null);
     const tokens = useMemo(() => parseComposerTokens(value), [value]);
     const referenceById = useMemo(() => new Map(inputs.map((input) => [input.nodeId, input])), [inputs]);
     const candidates = useMemo(() => {
@@ -110,8 +114,15 @@ export function CanvasConfigComposer({ value, inputs, onChange, onClose }: Canva
     return (
         <div
             data-canvas-no-zoom
-            className="rounded-2xl border p-3 shadow-2xl backdrop-blur"
-            style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }}
+            className="relative rounded-[8px] border p-3 shadow-xl backdrop-blur-2xl transition-all duration-200 ease-out animate-in fade-in-0 zoom-in-[0.98] focus-within:shadow-2xl"
+            style={{
+                background: isDark ? "rgba(24, 23, 21, 0.88)" : "rgba(255, 255, 255, 0.88)",
+                borderColor: isDark ? "rgba(255, 255, 255, 0.10)" : "rgba(0, 0, 0, 0.08)",
+                boxShadow: isDark
+                    ? "0 4px 6px -1px rgba(0, 0, 0, 0.3), 0 16px 36px -4px rgba(0, 0, 0, 0.5), inset 0 1px 0 0 rgba(255, 255, 255, 0.05)"
+                    : "0 4px 6px -1px rgba(0, 0, 0, 0.03), 0 12px 28px -4px rgba(28, 25, 23, 0.08), inset 0 1px 0 0 rgba(255, 255, 255, 0.85)",
+                color: theme.node.text,
+            }}
             onMouseDown={stopCanvasInteraction}
             onPointerDown={stopCanvasInteraction}
             onWheel={(event) => event.stopPropagation()}
@@ -121,15 +132,39 @@ export function CanvasConfigComposer({ value, inputs, onChange, onClose }: Canva
                     <div className="shrink-0 text-xs font-semibold">{t("canvas.composer.title")}</div>
                     <div className="truncate text-[11px] opacity-55">{t("canvas.composer.description")}</div>
                 </div>
-                <Button size="small" type="text" className="!h-7 !w-7 !min-w-7 !p-0" icon={<X className="size-3.5" />} onClick={onClose} />
+                <div className="flex items-center gap-1.5">
+                    <CanvasPromptOptimizerPopover
+                        prompt={value}
+                        modality="image"
+                        onApply={(newPrompt) => {
+                            setPreviousValue(value);
+                            onChange(newPrompt);
+                        }}
+                        onAppend={(extraPrompt) => {
+                            setPreviousValue(value);
+                            const updated = value.trim() ? `${value.trim()}\n${extraPrompt.trim()}` : extraPrompt.trim();
+                            onChange(updated);
+                        }}
+                        onUndo={() => {
+                            if (previousValue !== null) {
+                                onChange(previousValue);
+                                setPreviousValue(null);
+                            }
+                        }}
+                        canUndo={previousValue !== null}
+                        iconOnly={true}
+                        buttonClassName="!h-7 !w-7 !min-w-7 !rounded-[6px] !p-0 !text-xs !font-medium border border-amber-500/25 bg-amber-500/[0.08] hover:bg-amber-500/[0.15] text-amber-700 dark:text-amber-400"
+                    />
+                    <Button size="small" type="text" className="!h-7 !w-7 !min-w-7 !p-0 !rounded-[6px] opacity-70 transition-opacity hover:opacity-100" icon={<X className="size-3.5" />} onClick={onClose} />
+                </div>
             </div>
-            <div className="relative rounded-xl">
-                {!value.trim() ? <div className="pointer-events-none absolute left-3 top-2 text-sm leading-7" style={{ color: theme.node.placeholder }}>{t("canvas.composer.placeholder")}</div> : null}
+            <div className="relative rounded-[6px]">
+                {!value.trim() ? <div className="pointer-events-none absolute left-3 top-2 text-sm leading-6" style={{ color: theme.node.placeholder }}>{t("canvas.composer.placeholder")}</div> : null}
                 <div
                     ref={editorRef}
                     contentEditable
                     suppressContentEditableWarning
-                    className="thin-scrollbar min-h-28 max-h-72 w-full overflow-y-auto overscroll-contain whitespace-pre-wrap break-words px-3 py-2 text-sm leading-7 outline-none"
+                    className="thin-scrollbar min-h-24 max-h-72 w-full overflow-y-auto overscroll-contain whitespace-pre-wrap break-words rounded-[6px] px-3 py-2 text-sm leading-6 outline-none"
                     style={{ color: theme.node.text }}
                     onInput={() => {
                         if (!composingRef.current) syncFromEditor();
@@ -197,13 +232,13 @@ function MentionMenu({ inputs, allInputs, activeIndex, theme, onSelect }: { inpu
     };
 
     return (
-        <div className="absolute left-2 top-[calc(100%+6px)] z-[90] max-h-56 w-64 overflow-y-auto rounded-xl border p-1 shadow-2xl" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border }}>
+        <div className="absolute left-2 top-[calc(100%+6px)] z-[90] max-h-56 w-64 overflow-y-auto rounded-[8px] border p-1 shadow-2xl backdrop-blur-xl animate-in fade-in-0 zoom-in-95 duration-100" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border }}>
             {inputs.map((input, index) => (
                 <button
                     key={input.nodeId}
                     ref={index === activeIndex ? activeItemRef : undefined}
                     type="button"
-                    className="flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition"
+                    className="flex w-full min-w-0 items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs transition-colors"
                     style={{ background: index === activeIndex ? theme.toolbar.activeBg : "transparent", color: index === activeIndex ? theme.toolbar.activeText : theme.node.text }}
                     onMouseDown={(event) => {
                         event.preventDefault();
@@ -223,11 +258,11 @@ function MentionMenu({ inputs, allInputs, activeIndex, theme, onSelect }: { inpu
 }
 
 function ResourcePreview({ input }: { input: NodeGenerationInput }) {
-    if (input.type === "image" && input.image) return <img src={input.image.dataUrl} alt="" className="size-9 rounded-md object-cover" />;
-    if (input.type === "video" && input.video) return <video src={input.video.url} className="size-9 rounded-md bg-black object-cover" muted preload="metadata" />;
+    if (input.type === "image" && input.image) return <img src={input.image.dataUrl} alt="" className="size-9 rounded-[4px] object-cover" />;
+    if (input.type === "video" && input.video) return <video src={input.video.url} className="size-9 rounded-[4px] bg-black object-cover" muted preload="metadata" />;
     const Icon = input.type === "audio" ? Music2 : input.type === "video" ? Video : input.type === "image" ? ImageIcon : FileText;
     return (
-        <span className="grid size-9 shrink-0 place-items-center rounded-md bg-black/10">
+        <span className="grid size-9 shrink-0 place-items-center rounded-[4px] bg-black/10 dark:bg-white/10">
             <Icon className="size-4" />
         </span>
     );
@@ -237,14 +272,14 @@ function createReferenceChip(input: NodeGenerationInput, inputs: NodeGenerationI
     const wrapper = document.createElement("span");
     wrapper.contentEditable = "false";
     wrapper.dataset.referenceNodeId = input.nodeId;
-    wrapper.className = "mx-px inline-flex h-7 max-w-40 items-center justify-center overflow-hidden rounded-md border px-1 text-xs leading-none align-middle";
+    wrapper.className = "mx-0.5 inline-flex h-6 max-w-40 items-center justify-center overflow-hidden rounded-[4px] border px-1.5 text-xs leading-none align-middle font-medium shadow-2xs";
     Object.assign(wrapper.style, chipStyle(theme));
     if (input.type === "image" && input.image) {
         const image = document.createElement("img");
         image.src = input.image.dataUrl;
         image.alt = input.title;
-        image.className = "size-6 rounded object-cover";
-        wrapper.className = "mx-px inline-flex size-6 items-center justify-center overflow-hidden rounded align-middle";
+        image.className = "size-6 rounded-[4px] object-cover";
+        wrapper.className = "mx-0.5 inline-flex size-6 items-center justify-center overflow-hidden rounded-[4px] border border-black/10 dark:border-white/10 align-middle shadow-2xs transition-transform hover:scale-105";
         wrapper.appendChild(image);
         wrapper.addEventListener("click", (event) => {
             event.preventDefault();

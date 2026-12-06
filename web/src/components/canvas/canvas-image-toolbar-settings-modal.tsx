@@ -161,7 +161,7 @@ export function ImageToolSettingsModal({
                 <div className="relative flex min-h-[300px] w-full justify-center pt-20 pb-9">
                     <div
                         ref={previewToolbarRef}
-                        className="hide-scrollbar absolute left-2 right-2 top-3 z-10 flex h-12 items-center overflow-x-auto rounded-[18px] border px-1 text-[13px]"
+                        className="hide-scrollbar absolute left-2 right-2 top-3 z-10 flex h-11 items-center overflow-x-auto rounded-2xl border px-1.5 text-xs"
                         style={{ background: token.colorBgElevated, borderColor: token.colorBorderSecondary, boxShadow: token.boxShadowSecondary, color: token.colorText }}
                         onScroll={syncPreviewScroll}
                     >
@@ -170,7 +170,7 @@ export function ImageToolSettingsModal({
                         ))}
                     </div>
                     <div
-                        className="flex h-48 w-full max-w-[360px] flex-col items-center justify-center rounded-xl border"
+                        className="flex h-48 w-full max-w-[360px] flex-col items-center justify-center rounded-none border"
                         style={{ background: token.colorFillAlter, borderColor: token.colorBorderSecondary, color: token.colorTextSecondary }}
                     >
                         <ImageIcon className="mb-2 size-8" />
@@ -222,8 +222,8 @@ export function ImageToolSettingsModal({
 function PreviewToolbarItem({ tool, showLabels }: { tool: PreviewTool; showLabels: boolean }) {
     return (
         <Tooltip title={tool.title}>
-            <span className="flex h-12 shrink-0 items-center px-1.5" style={{ color: tool.danger ? "#ef4444" : undefined }}>
-                <span className={`flex h-9 items-center rounded-lg px-2 ${showLabels ? "gap-2" : "justify-center"}`}>
+            <span className="flex h-11 shrink-0 items-center px-0.5" style={{ color: tool.danger ? "#ef4444" : undefined }}>
+                <span className={`flex h-8 items-center rounded-xl px-2.5 text-xs ${showLabels ? "gap-1.5" : "justify-center"}`}>
                     {tool.icon}
                     {showLabels ? <span className="whitespace-nowrap">{tool.label}</span> : null}
                 </span>
