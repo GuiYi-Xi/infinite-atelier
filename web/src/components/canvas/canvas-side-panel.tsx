@@ -11,7 +11,7 @@ import { getNodeDefinition } from "@/lib/canvas/node-registry";
 import { cn } from "@/lib/utils";
 import { uploadMediaFile } from "@/services/file-storage";
 import { resolveImageUrl, uploadImage } from "@/services/image-storage";
-import { useAssetPreview, useInView } from "@/hooks/use-blob-preview";
+import { useAssetPreview, useImageSource, useInView } from "@/hooks/use-blob-preview";
 import { THUMB_SIZE, resolveThumbUrl } from "@/storage/thumbs";
 import { useAssetStore, type Asset, type AssetKind } from "@/stores/use-asset-store";
 import { useGenerationHistoryStore, type GenerationHistoryRecord } from "@/stores/canvas/use-generation-history-store";
@@ -218,7 +218,7 @@ function CanvasNodesTab({ nodes, selectedNodeIds, onFocusNode, onPreviewNode, th
                                     <button type="button" onClick={() => (selectMode ? toggleChecked(node.id) : onFocusNode(node.id))} className="flex min-w-0 flex-1 items-center gap-3 px-2 py-2 text-left" title={selectMode ? undefined : t("canvas.sidePanel.focusNode")}>
                                         {selectMode ? <CheckMark checked={isChecked} theme={theme} /> : null}
                                         <span className="grid size-10 shrink-0 place-items-center overflow-hidden rounded-md">
-                                            {isImage ? <img src={node.metadata!.content} alt={node.title} className="size-full object-cover" /> : <Icon className="size-5 opacity-60" />}
+                                            {isImage ? <NodeListThumb node={node} /> : <Icon className="size-5 opacity-60" />}
                                         </span>
                                         <span className="min-w-0 flex-1 space-y-0.5">
                                             <span className="block truncate text-sm font-medium leading-snug">{node.title || getNodeDefinition(node.type)?.title || t("canvas.node.untitled")}</span>
@@ -536,6 +536,21 @@ const CanvasHistoryTab = memo(function CanvasHistoryTab({ theme }: { theme: Canv
         </div>
     );
 });
+
+/**
+ * 40px list slot. Resolves the 256px thumbnail instead of the node's full-size blob so opening
+ * the panel does not decode one full-resolution bitmap per listed node.
+ */
+function NodeListThumb({ node }: { node: CanvasNodeData }) {
+    const [ref, inView] = useInView<HTMLSpanElement>();
+    const storageKey = node.metadata?.storageKey || node.metadata?.images?.[0]?.storageKey;
+    const { src } = useImageSource(storageKey, node.metadata?.content || "", THUMB_SIZE.grid, inView);
+    return (
+        <span ref={ref} className="grid size-10 shrink-0 place-items-center overflow-hidden rounded-md">
+            {inView && src ? <img src={src} alt={node.title} loading="lazy" decoding="async" className="size-full object-cover" /> : null}
+        </span>
+    );
+}
 
 function HistoryThumb({ storageKey, prompt, theme }: { storageKey: string; prompt?: string; theme: CanvasTheme }) {
     const [url, setUrl] = useState("");

@@ -50,13 +50,16 @@ export function useInView<T extends Element>() {
  * Resolves the best available source for an image: the preview thumbnail when it exists,
  * otherwise the full-size blob URL. Returns whether the source is a scaled thumbnail so
  * callers can avoid overwriting the node's original pixel dimensions.
+ *
+ * `size` should come from `thumbSizeForDisplay`; `enabled` lets callers skip the IndexedDB
+ * lookup entirely for nodes that are off-screen or too small to paint.
  */
-export function useImageSource(storageKey?: string, fallback = "", size: number = THUMB_SIZE.preview) {
+export function useImageSource(storageKey?: string, fallback = "", size: number = THUMB_SIZE.preview, enabled = true) {
     const [state, setState] = useState(() => ({ src: fallback, isThumb: false }));
 
     useEffect(() => {
         let cancelled = false;
-        if (!storageKey || !fallback) {
+        if (!enabled || !storageKey || !fallback) {
             setState({ src: fallback, isThumb: false });
             return;
         }
@@ -73,7 +76,7 @@ export function useImageSource(storageKey?: string, fallback = "", size: number 
         return () => {
             cancelled = true;
         };
-    }, [storageKey, fallback, size]);
+    }, [storageKey, fallback, size, enabled]);
 
     return state;
 }

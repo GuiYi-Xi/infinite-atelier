@@ -4,8 +4,33 @@ import type { ThumbRecord } from "@/storage/schema";
 
 export const THUMB_SIZE = {
     grid: 256,
+    mid: 640,
     preview: 1280,
 } as const;
+
+// Below this many device pixels a node is a colour block on screen anyway, so it is not worth
+// decoding any bitmap for it at all.
+const MIN_DECODED_PX = 24;
+
+/**
+ * Picks the smallest thumbnail tier that still covers the on-screen pixel size of a node.
+ *
+ * Decoded bitmaps are always width x height x 4 bytes regardless of how small CSS paints them,
+ * so a 1280px tier costs ~9.8 MB per node while the 256px tier costs ~0.4 MB. Returning 0 tells
+ * the caller to paint a placeholder instead of mounting an <img>.
+ */
+export function thumbSizeForDisplay(displayPx: number): number {
+    if (!Number.isFinite(displayPx) || displayPx < MIN_DECODED_PX) return 0;
+    if (displayPx <= THUMB_SIZE.grid) return THUMB_SIZE.grid;
+    if (displayPx <= THUMB_SIZE.mid) return THUMB_SIZE.mid;
+    return THUMB_SIZE.preview;
+}
+
+/** Device pixels a node actually paints, clamped because beyond 2x the extra pixels are invisible. */
+export function displayPixelsFor(scale: number, cssWidth: number) {
+    const dpr = typeof window === "undefined" ? 1 : Math.min(window.devicePixelRatio || 1, 2);
+    return Math.max(1, cssWidth * scale) * dpr;
+}
 
 export function thumbKeyFor(storageKey: string, size: number) {
     return "thumb:" + storageKey + "@" + size;

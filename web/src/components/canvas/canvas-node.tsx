@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import { ChevronRight, Clapperboard, Copy, Group, Image as ImageIcon, Images, LayoutGrid, Music2, Puzzle, RefreshCw, Star, Trash2, Video } from "lucide-react";
 
 import { canvasThemes } from "@/lib/canvas-theme";
-import { THUMB_SIZE } from "@/storage/thumbs";
+import { THUMB_SIZE, displayPixelsFor, thumbSizeForDisplay } from "@/storage/thumbs";
 import { useImageSource, useInView } from "@/hooks/use-blob-preview";
 import { formatBytes } from "@/lib/image-utils";
 import { getNodeDefinition } from "@/lib/canvas/node-registry";
@@ -59,6 +59,8 @@ type CanvasNodeProps = {
 type NodeContentRendererProps = {
     node: CanvasNodeData;
     theme: (typeof canvasThemes)[keyof typeof canvasThemes];
+    /** Canvas zoom factor, used to pick a thumbnail tier that matches the painted size. */
+    scale: number;
     isEditingContent: boolean;
     textareaRef: React.RefObject<HTMLTextAreaElement | null>;
     isBatchRoot: boolean;
@@ -436,6 +438,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                     <NodeContent
                         node={data}
                         theme={theme}
+                        scale={scale}
                         isEditingContent={isEditingContent}
                         textareaRef={textareaRef}
                         isBatchRoot={isBatchRoot}
@@ -649,6 +652,7 @@ function ImageNodeContent(props: NodeContentRendererProps) {
     return (
         <ImageContent
             node={props.node}
+            scale={props.scale}
             batchExpanded={props.batchExpanded}
             onToggleBatch={props.onToggleBatch}
             onSetBatchPrimary={props.onSetBatchPrimary}
@@ -714,6 +718,7 @@ function AudioNodeContent({ node, theme }: NodeContentRendererProps) {
 
 function ImageContent({
     node,
+    scale,
     batchExpanded,
     onToggleBatch,
     onSetBatchPrimary,
@@ -725,6 +730,7 @@ function ImageContent({
     onImageNaturalSize,
 }: {
     node: CanvasNodeData;
+    scale: number;
     batchExpanded: boolean;
     onToggleBatch?: () => void;
     onSetBatchPrimary?: (imageId: string) => void;
@@ -744,7 +750,11 @@ function ImageContent({
     const primaryImage = images.find((image) => image.id === primaryImageId);
     const primaryContent = primaryImage?.content || node.metadata?.content;
     const [frameRef, frameInView] = useInView<HTMLDivElement>();
-    const { src: displaySrc, isThumb } = useImageSource(primaryImage?.storageKey || node.metadata?.storageKey, primaryContent || "", THUMB_SIZE.preview);
+    // Decode only as many pixels as this node actually paints: without this a canvas of 200 nodes
+    // holds ~2 GB of 1280px bitmaps even when they are painted 80px wide.
+    const thumbSize = thumbSizeForDisplay(displayPixelsFor(scale, node.width));
+    const paintImage = frameInView && thumbSize > 0;
+    const { src: displaySrc, isThumb } = useImageSource(primaryImage?.storageKey || node.metadata?.storageKey, primaryContent || "", thumbSize || THUMB_SIZE.grid, paintImage);
 
     return (
         <BatchFrame batchCount={batchCount} batchExpanded={batchExpanded}>
@@ -757,6 +767,7 @@ function ImageContent({
                               node={node}
                               image={image}
                               index={index}
+                              scale={scale}
                               onView={() => onViewBatchImage?.(image.id)}
                               onSetPrimary={() => onSetBatchPrimary?.(image.id)}
                               onDuplicate={() => onDuplicateBatchImage?.(image.id)}
@@ -767,7 +778,7 @@ function ImageContent({
                 : null}
             <div ref={frameRef} className="h-full w-full overflow-hidden rounded-none">
                 {primaryContent ? (
-                    frameInView ? (
+                    paintImage ? (
                         <img
                             src={displaySrc || primaryContent}
                             alt={node.title}
@@ -836,6 +847,7 @@ function ExpandedImageCard({
     node,
     image,
     index,
+    scale,
     onView,
     onSetPrimary,
     onDuplicate,
@@ -845,6 +857,7 @@ function ExpandedImageCard({
     node: CanvasNodeData;
     image: CanvasNodeImage;
     index: number;
+    scale: number;
     onView: () => void;
     onSetPrimary: () => void;
     onDuplicate: () => void;
@@ -854,7 +867,9 @@ function ExpandedImageCard({
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const { t } = useTranslation();
     const [cardRef, cardInView] = useInView<HTMLDivElement>();
-    const { src: displaySrc } = useImageSource(image.storageKey, image.content || "", THUMB_SIZE.grid);
+    const thumbSize = thumbSizeForDisplay(displayPixelsFor(scale, node.width));
+    const paintImage = cardInView && thumbSize > 0;
+    const { src: displaySrc } = useImageSource(image.storageKey, image.content || "", thumbSize || THUMB_SIZE.grid, paintImage);
     const count = node.metadata?.images?.length || 0;
     const columns = Math.min(count, 4);
     const rows = Math.ceil(count / columns);
@@ -892,7 +907,7 @@ function ExpandedImageCard({
             }}
         >
             {image.content ? (
-                cardInView ? (
+                paintImage ? (
                     <img src={displaySrc || image.content} alt={node.title} draggable={false} decoding="async" className="pointer-events-none h-full w-full select-none object-cover" />
                 ) : (
                     <div className="h-full w-full" style={{ background: theme.node.panel }} />
